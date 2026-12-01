@@ -3,10 +3,17 @@ package session
 import (
 	"context"
 	"errors"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/teslashibe/voice-go/turn"
 )
+
+// DefaultSayMargin is how long Say waits for the line to report a line's
+// last mark beyond the time its audio takes to play, when
+// SayOptions.Timeout is zero.
+const DefaultSayMargin = 3 * time.Second
 
 // Errors from Call and Session methods.
 var (
@@ -14,7 +21,8 @@ var (
 	// could be carried out.
 	ErrCallEnded = errors.New("session: the call has ended")
 	// ErrNotHeard: a Say line was cut before the caller heard all of it
-	// (the call ending, or its audio failing).
+	// (the call ending, or its audio failing), or the line didn't report
+	// its marks within SayOptions.Timeout.
 	ErrNotHeard = errors.New("session: the line was not heard in full")
 	// ErrNoCall: Session.Say or Session.Release found no running call.
 	ErrNoCall = errors.New("session: no call is running")
@@ -63,16 +71,84 @@ func (cl *Call) Wait() (EndReason, error) {
 // Done closes once the call is over and Wait would return.
 func (cl *Call) Done() <-chan struct{} { return cl.done }
 
+// SayOptions change how Call.SayWith waits for the caller to hear a line.
+type SayOptions struct {
+	// Timeout bounds the wait for the line's marks, counted from when its
+	// audio has all been sent to the line. Zero waits for as long as the
+	// audio queued on the line still takes to play, plus DefaultSayMargin.
+	// Negative waits as long as it takes, as v0.2.0 did. When it passes,
+	// Say returns ErrNotHeard, the sentences still waiting are reported as
+	// BotEntry events, and the call goes on as if their marks had come.
+	Timeout time.Duration
+	// HeardOnTimeout counts the sentences whose marks didn't come before
+	// Timeout as heard: their BotEntry has Heard set and they join the
+	// history. Left false, they are reported as not heard and left out of
+	// the history.
+	HeardOnTimeout bool
+}
+
 // Say speaks text on the call through the session's voice and line cache,
 // one mark per sentence, reports each sentence to the Observer as a
 // BotEntry of kind EntrySay, and adds what the caller heard to the history.
 // It returns once the caller has heard the last sentence, or with
-// ErrNotHeard if any of it was cut, ErrCallEnded if the call ended first,
-// or ctx's error. The line plays at once, alongside a turn in progress if
+// ErrNotHeard if any of it was cut or the line didn't report its marks in
+// time (see SayOptions.Timeout), ErrCallEnded if the call ended first, or
+// ctx's error. The line plays at once, alongside a turn in progress if
 // there is one (wait fillers hold off while it plays), and the caller
-// can't interrupt it. Ending ctx stops the wait, not the line.
+// can't interrupt it until its last mark is reported. Ending ctx stops the
+// wait, not the line. Say works during a Hold. It is SayWith with the zero
+// SayOptions.
 func (cl *Call) Say(ctx context.Context, text string) error {
-	req := &sayReq{text: text, done: make(chan error, 1)}
+	return cl.SayWith(ctx, text, SayOptions{})
+}
+
+// SayWith is Say with options.
+func (cl *Call) SayWith(ctx context.Context, text string, opt SayOptions) error {
+	req := &sayReq{text: text, opt: opt, done: make(chan error, 1)}
+	select {
+	case cl.c.ev <- req:
+	case <-cl.c.quit:
+		return ErrCallEnded
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case err := <-req.done:
+		return err
+	case <-cl.done:
+		select {
+		case err := <-req.done:
+			return err
+		default:
+			return ErrCallEnded
+		}
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Hold stops the model and keeps the line for the app: the turn in
+// progress is cancelled (its tool calls run on to their own timeouts, but
+// say nothing more), agent audio not yet heard is cleared, and until
+// Resume or Release the session starts no new turn and says no idle,
+// resume, filler, tool or wait line. Say keeps working, so an app can Hold,
+// Say a handoff line and Release. The caller can't interrupt during a hold;
+// words they say are reported as CallerTurn events and answered after
+// Resume. The silence timeout doesn't run during a hold; MaxDuration does.
+// The line can only clear everything queued on it, so a Say line still
+// playing when Hold clears is cut too (that Say returns ErrNotHeard); Hold
+// clears only when there is model audio to clear. Hold returns once the
+// call is on hold, ErrCallEnded when it has ended or is ending, or ctx's
+// error.
+func (cl *Call) Hold(ctx context.Context) error { return cl.hold(ctx, true) }
+
+// Resume takes the call off hold: words the caller said during the hold
+// get their turn, and idle lines and the silence timeout run again. It does
+// nothing on a call that isn't on hold.
+func (cl *Call) Resume(ctx context.Context) error { return cl.hold(ctx, false) }
+
+func (cl *Call) hold(ctx context.Context, on bool) error {
+	req := &holdReq{on: on, done: make(chan error, 1)}
 	select {
 	case cl.c.ev <- req:
 	case <-cl.c.quit:
@@ -120,6 +196,33 @@ func (s *Session) Say(ctx context.Context, text string) error {
 		return err
 	}
 	return cl.Say(ctx, text)
+}
+
+// SayWith speaks text on the Session's only running call; see Call.SayWith.
+func (s *Session) SayWith(ctx context.Context, text string, opt SayOptions) error {
+	cl, err := s.only()
+	if err != nil {
+		return err
+	}
+	return cl.SayWith(ctx, text, opt)
+}
+
+// Hold puts the Session's only running call on hold; see Call.Hold.
+func (s *Session) Hold(ctx context.Context) error {
+	cl, err := s.only()
+	if err != nil {
+		return err
+	}
+	return cl.Hold(ctx)
+}
+
+// Resume takes the Session's only running call off hold; see Call.Resume.
+func (s *Session) Resume(ctx context.Context) error {
+	cl, err := s.only()
+	if err != nil {
+		return err
+	}
+	return cl.Resume(ctx)
 }
 
 // Release hands back the line of the Session's only running call; see
@@ -191,10 +294,61 @@ func (c *call) sayFinished(j *job, sents []turn.Sentence) {
 	}
 	if j.sayPending == 0 {
 		c.answerSay(j, j.sayErr)
+		return
 	}
+	if j.say == nil || j.say.opt.Timeout < 0 {
+		return
+	}
+	wait := j.say.opt.Timeout
+	if wait == 0 {
+		c.mu.Lock()
+		end := j.playEnd
+		c.mu.Unlock()
+		wait = max(end.Sub(c.clock.Now()), 0) + DefaultSayMargin
+	}
+	j.sayTimer = c.clock.AfterFunc(wait, func() { c.send(sayTimedOut{job: j}) })
+}
+
+// sayTimedOut gives up on a Say job's marks: the sentences still waiting are
+// reported (heard or not, as SayOptions.HeardOnTimeout says) and forgotten,
+// so the call goes on, and Say returns ErrNotHeard.
+func (c *call) sayTimedOut(j *job) {
+	if j.say == nil {
+		return // answered meanwhile
+	}
+	heard := j.say.opt.HeardOnTimeout
+	var late []markInfo
+	for m, x := range c.sayWait {
+		if x != j {
+			continue
+		}
+		delete(c.sayWait, m)
+		if heard {
+			c.heard[m] = true
+		}
+		c.mu.Lock()
+		info, ok := c.marks[m]
+		delete(c.marks, m)
+		c.mu.Unlock()
+		if ok {
+			late = append(late, info)
+		}
+	}
+	sort.Slice(late, func(a, b int) bool { return late[a].seq < late[b].seq })
+	for _, info := range late {
+		if heard {
+			c.lastHeard = info.s.Text
+		}
+		c.observe(c.entry(info, heard))
+	}
+	c.answerSay(j, ErrNotHeard)
 }
 
 func (c *call) answerSay(j *job, err error) {
+	if j.sayTimer != nil {
+		j.sayTimer.Stop()
+		j.sayTimer = nil
+	}
 	if j.say == nil {
 		return
 	}
@@ -219,12 +373,60 @@ func (c *call) release() {
 		j.cancel()
 	}
 	if c.outstanding() > 0 {
-		c.playMu.Lock()
-		_ = c.line.Clear(c.ctx)
-		c.playMu.Unlock()
+		_ = c.clearLine()
 		c.drainPlayed()
 		c.dropMarks()
 	}
 	c.released = true
 	c.finish(EndReleased, nil)
+}
+
+// hold puts the call on hold or takes it off; see Call.Hold.
+func (c *call) hold(on bool) error {
+	if c.ending != "" || c.finished {
+		return ErrCallEnded
+	}
+	if !on {
+		c.held = false
+		return nil
+	}
+	if c.held {
+		return nil
+	}
+	c.held = true
+	c.disarm(timerResume)
+	c.resume = nil
+	modelAudio := c.job != nil
+	c.mu.Lock()
+	for _, info := range c.marks {
+		if info.kind != EntrySay {
+			modelAudio = true
+		}
+	}
+	c.mu.Unlock()
+	if j := c.job; j != nil {
+		j.cut = true
+		j.cancel()
+	}
+	if modelAudio {
+		_ = c.clearLine()
+		c.drainPlayed()
+		c.dropMarks()
+	}
+	if n := c.next; n != nil {
+		c.next = nil
+		c.holdTurn(*n)
+	}
+	return nil
+}
+
+// holdTurn keeps a caller turn that came during a hold for Resume: words
+// already transcribed are queued, and audio is transcribed first.
+func (c *call) holdTurn(t pendingTurn) {
+	switch {
+	case t.text != "":
+		c.queued = append(c.queued, t.text)
+	case t.utt != nil && len(t.audio) > 0:
+		c.transcribe(t.utt, t.audio, true)
+	}
 }

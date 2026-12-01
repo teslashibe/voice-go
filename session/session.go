@@ -109,6 +109,8 @@ type job struct {
 	say           *sayReq // the request a Say job answers
 	sayPending    int     // its marks not yet heard
 	sayErr        error
+	sayTimer      turn.Timer // ends the wait for a Say job's marks
+	playEnd       time.Time  // when the job's audio queued so far should finish playing (guarded by call.mu)
 
 	mu    sync.Mutex
 	notes map[string]turn.Sentence
@@ -163,7 +165,7 @@ type sttDone struct {
 	utt   *utterance
 	final bool
 	text  string
-	conf  *float64
+	tr    stt.Transcript
 	err   error
 }
 
@@ -171,17 +173,27 @@ type checkDone struct {
 	utt      *utterance
 	at       time.Duration // the speech end it was asked about
 	text     string
-	conf     *float64
+	tr       stt.Transcript
 	decision TurnDecision
 	failed   bool // the transcript failed; the hook was not asked
 }
 
 type sayReq struct {
 	text string
+	opt  SayOptions
 	done chan error // buffered; answered once
 }
 
 type releaseReq struct{}
+
+// holdReq puts the call on hold (on) or takes it off.
+type holdReq struct {
+	on   bool
+	done chan error // buffered; answered once
+}
+
+// sayTimedOut: a Say job's marks didn't come within its timeout.
+type sayTimedOut struct{ job *job }
 
 type interjectReq struct {
 	job   *job
@@ -220,12 +232,13 @@ type call struct {
 	picker *fillers.Picker
 	playMu sync.Mutex // one Play at a time, and none while Clear runs
 
-	mu           sync.Mutex // guards marks, toolWait, backoffUntil and sayEnd, shared with job goroutines
+	mu           sync.Mutex // guards marks, toolWait, backoffUntil, sayEnd and lineEnd, shared with job goroutines
 	marks        map[string]markInfo
 	markSeq      int
 	toolWait     bool
 	backoffUntil time.Time // no agent audio starts before this, after a barge-in
 	sayEnd       time.Time // when Say audio sent so far should finish playing
+	lineEnd      time.Time // when all agent audio sent so far should finish playing
 	speaking     atomic.Bool
 	lastSpeech   atomic.Int64 // unix nanoseconds of the last frame the caller was speaking, 0 when never
 	saying       atomic.Int32 // Say lines in progress
@@ -271,6 +284,7 @@ type call struct {
 	sayWait    map[string]*job // Say marks not yet heard
 	droppedSay map[string]bool // Say marks dropped before their job finished
 
+	held     bool // Hold: no new turns or fixed lines until Resume or Release
 	ending   EndReason
 	closing  *job
 	released bool
@@ -511,7 +525,7 @@ func (c *call) maybeAskEndOfTurn(u *utterance) {
 		}
 		check.Transcript = strings.TrimSpace(tr.Text)
 		d := hook(c.ctx, check)
-		c.send(checkDone{utt: u, at: at, text: check.Transcript, conf: tr.Confidence, decision: d})
+		c.send(checkDone{utt: u, at: at, text: check.Transcript, tr: tr, decision: d})
 	}()
 }
 
@@ -567,8 +581,8 @@ func (c *call) endChecked(u *utterance, d checkDone) {
 	}
 	c.utt = nil
 	c.det.Reset()
-	ct := CallerTurn{Text: d.text, Start: c.since(u.startAt), End: c.since(u.endAt)}
-	if c.ignoredText(d.text, d.conf) {
+	ct := callerTurn(d.text, d.tr, c.since(u.startAt), c.since(u.endAt))
+	if c.ignoredText(d.text, d.tr.Confidence) {
 		ct.Ignored = true
 		c.observe(ct)
 		return
@@ -680,7 +694,7 @@ func (c *call) transcribe(u *utterance, pcm []int16, final bool) {
 	go func() {
 		defer c.wg.Done()
 		tr, err := c.cfg.STT.Transcribe(c.ctx, pcm, c.cfg.Language)
-		c.send(sttDone{utt: u, final: final, text: strings.TrimSpace(tr.Text), conf: tr.Confidence, err: err})
+		c.send(sttDone{utt: u, final: final, text: strings.TrimSpace(tr.Text), tr: tr, err: err})
 	}()
 }
 
@@ -702,7 +716,9 @@ func (c *call) inToolWait() bool {
 func (c *call) agentActive() bool { return c.job != nil || c.outstanding() > 0 || len(c.says) > 0 }
 
 func (c *call) interruptibleNow() bool {
-	if c.inToolWait() || len(c.says) > 0 {
+	// A Say line can't be cut from when it starts until its last mark is
+	// heard (or its wait times out), audio still queued on the line included.
+	if c.inToolWait() || len(c.says) > 0 || len(c.sayWait) > 0 {
 		return false
 	}
 	if c.job != nil {
@@ -712,7 +728,7 @@ func (c *call) interruptibleNow() bool {
 }
 
 func (c *call) canBargeIn() bool {
-	return c.ending == "" && c.agentActive() && c.interruptibleNow()
+	return c.ending == "" && !c.held && c.agentActive() && c.interruptibleNow()
 }
 
 func (c *call) bargeIn(u *utterance, text string) {
@@ -720,9 +736,7 @@ func (c *call) bargeIn(u *utterance, text string) {
 		j.cut = true
 		j.cancel()
 	}
-	c.playMu.Lock()
-	err := c.line.Clear(c.ctx)
-	c.playMu.Unlock()
+	err := c.clearLine()
 	cleared := c.clock.Now()
 	if err == nil {
 		c.drainPlayed() // reported before Clear returned: heard
@@ -759,6 +773,18 @@ func cutSentence(dropped []markInfo) string {
 		return ""
 	}
 	return first.s.Text
+}
+
+// clearLine drops every chunk queued on the line that the caller hasn't
+// heard yet.
+func (c *call) clearLine() error {
+	c.playMu.Lock()
+	defer c.playMu.Unlock()
+	err := c.line.Clear(c.ctx)
+	c.mu.Lock()
+	c.lineEnd = time.Time{}
+	c.mu.Unlock()
+	return err
 }
 
 func (c *call) drainPlayed() {
@@ -898,9 +924,14 @@ func (c *call) player(j *job) func(ctx context.Context, pcm []int16, mark string
 		if len(pcm) > 0 && first.IsZero() {
 			first = now
 		}
-		if len(pcm) > 0 && j.kind == EntrySay {
+		if len(pcm) > 0 {
+			d := time.Duration(len(pcm)) * time.Second / tts.SampleRate
 			c.mu.Lock()
-			c.sayEnd = later(c.sayEnd, now).Add(time.Duration(len(pcm)) * time.Second / tts.SampleRate)
+			c.lineEnd = later(c.lineEnd, now).Add(d)
+			j.playEnd = c.lineEnd
+			if j.kind == EntrySay {
+				c.sayEnd = later(c.sayEnd, now).Add(d)
+			}
 			c.mu.Unlock()
 		}
 		out := rs.push(pcm)
@@ -997,6 +1028,10 @@ func (c *call) startLine(text string, kind EntryKind, interruptible bool) *job {
 }
 
 func (c *call) startTurn(t pendingTurn) {
+	if c.held {
+		c.holdTurn(t)
+		return
+	}
 	if c.job != nil { // a cancelled turn is still finishing; its history comes first
 		c.next = &t
 		return
@@ -1060,16 +1095,16 @@ func (c *call) turnDeps(j *job, t pendingTurn, in turn.Input) turn.Deps {
 	deps := turn.Deps{
 		STT: cfg.STT, Model: cfg.Model, Voice: cfg.Voice, Lines: cfg.Lines, Tools: cfg.Tools,
 		Play: c.player(j), Clock: c.clock, WaitFillers: c.picker,
-		OnTranscript: func(text string) {
+		OnTranscribed: func(tr stt.Transcript) {
 			if t.reported {
 				return
 			}
-			ct := CallerTurn{Text: text, Ignored: text == "" || ignored}
+			start, end := c.since(in.EndOfTurn), c.since(in.EndOfTurn)
 			if utt != nil {
-				ct.Start, ct.End = c.since(utt.startAt), c.since(utt.endAt)
-			} else {
-				ct.Start, ct.End = c.since(in.EndOfTurn), c.since(in.EndOfTurn)
+				start, end = c.since(utt.startAt), c.since(utt.endAt)
 			}
+			ct := callerTurn(tr.Text, tr, start, end)
+			ct.Ignored = tr.Text == "" || ignored
 			c.observe(ct)
 		},
 		OnSentence: j.note,
@@ -1138,6 +1173,10 @@ func (c *call) onEvent(e any) {
 		c.startSay(e)
 	case releaseReq:
 		c.release()
+	case *holdReq:
+		e.done <- c.hold(e.on)
+	case sayTimedOut:
+		c.sayTimedOut(e.job)
 	case *interjectReq:
 		if e.job == c.job {
 			c.ijReq = e
@@ -1217,12 +1256,16 @@ func (c *call) onTranscript(d sttDone) {
 		return
 	}
 	c.sttPending--
-	ct := CallerTurn{Text: d.text, Start: c.since(u.startAt), End: c.since(u.endAt)}
+	ct := callerTurn(d.text, d.tr, c.since(u.startAt), c.since(u.endAt))
 	switch {
 	case c.ending != "", d.err != nil, !c.meaningful(d.text):
 		ct.Ignored = true
-	case !c.agentActive() && c.ijReq == nil && c.ignoredText(d.text, d.conf):
+	case !c.agentActive() && c.ijReq == nil && c.ignoredText(d.text, d.tr.Confidence):
 		ct.Ignored = true
+	case c.held && c.ignoredText(d.text, d.tr.Confidence):
+		ct.Ignored = true
+	case c.held:
+		c.queued = append(c.queued, d.text) // answered after Resume
 	case c.inToolWait() || c.ijReq != nil:
 		ct.DuringTool = true
 		c.interject = append(c.interject, d.text)
@@ -1248,7 +1291,7 @@ func (c *call) onTranscript(d sttDone) {
 func (c *call) onTimer(k timerKind) {
 	switch k {
 	case timerIdle:
-		if c.quiet && c.idleCount < c.cfg.Idle.Max {
+		if c.quiet && !c.held && c.idleCount < c.cfg.Idle.Max {
 			c.idleCount++
 			lines := c.cfg.Idle.Lines
 			c.job = c.startLine(lines[(c.idleCount-1)%len(lines)], EntryIdle, true)
@@ -1293,9 +1336,7 @@ func (c *call) end(reason EndReason, msg string) {
 			j.cut = true
 			j.cancel()
 		}
-		c.playMu.Lock()
-		_ = c.line.Clear(c.ctx)
-		c.playMu.Unlock()
+		_ = c.clearLine()
 		c.drainPlayed()
 		c.dropMarks()
 	}
@@ -1322,13 +1363,13 @@ func (c *call) after() {
 		c.mu.Unlock()
 	}
 	idleAgent := c.job == nil && c.outstanding() == 0 && len(c.says) == 0
-	if c.ending == "" && idleAgent && len(c.queued) > 0 && c.utt == nil && c.sttPending == 0 && c.next == nil {
+	if c.ending == "" && !c.held && idleAgent && len(c.queued) > 0 && c.utt == nil && c.sttPending == 0 && c.next == nil {
 		q := strings.Join(c.queued, " ")
 		c.queued = nil
 		c.startTurn(pendingTurn{text: q, reported: true})
 		idleAgent = false
 	}
-	if r := c.resume; r != nil && r.due && c.ending == "" && idleAgent && c.utt == nil && c.sttPending == 0 && c.next == nil {
+	if r := c.resume; r != nil && r.due && c.ending == "" && !c.held && idleAgent && c.utt == nil && c.sttPending == 0 && c.next == nil {
 		c.resume = nil
 		text := c.cfg.BargeIn.ResumeLine
 		if text == "" {
@@ -1344,7 +1385,7 @@ func (c *call) after() {
 		c.finish(c.ending, nil)
 		return
 	}
-	q := c.ending == "" && idleAgent && c.utt == nil && !c.ep.Speaking() && c.sttPending == 0 &&
+	q := c.ending == "" && !c.held && idleAgent && c.utt == nil && !c.ep.Speaking() && c.sttPending == 0 &&
 		c.next == nil && len(c.queued) == 0
 	if q == c.quiet {
 		return

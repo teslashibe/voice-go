@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.2.1
+
+- `tools.Batch.OnResult` and `tools.Batch.Report`: a `BatchCaller` can hand over each call's answer as it arrives, and the turn counts that call as answered then (its Delayed lines stop and its Complete line is said) while the round still goes out as one request. A `BatchCaller` that never calls it works as before.
+- `session.CallerTurn` and `turn.Result` carry the transcript's `Language`, `Confidence` and `NoSpeechProb`; `turn.Deps.OnTranscribed` gets the whole `stt.Transcript` (`OnTranscript` still gets the text).
+- `Call.Hold` and `Call.Resume` (and `Session.Hold`, `Session.Resume`): cancel the turn in progress, clear model audio not yet heard, and start no turn or idle, resume, filler, tool or wait line until `Resume` or `Release`, while `Say` keeps working. Caller words during a hold are reported and answered after `Resume`.
+- `Call.SayWith`, `Session.SayWith`, `SayOptions` and `DefaultSayMargin`: `Say` now stops waiting for marks the line never reports, by default once the audio queued on the line has had time to play plus 3 s, and returns `ErrNotHeard`; `SayOptions.Timeout` sets the wait (negative waits forever, as before) and `SayOptions.HeardOnTimeout` counts the late sentences as heard for the history.
+- The caller can't barge into a `Say` line until its last mark is reported (or its wait times out), not only while its audio is being sent.
+
 ## v0.2.0
 
 ### turn, tools and fillers

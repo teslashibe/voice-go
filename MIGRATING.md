@@ -48,3 +48,10 @@ Almost everything in v0.2.0 is a new field, type or method. These are the change
 - `session.Session` now holds a mutex to track its running calls. Keep using the `*Session` that `New` returns; don't copy a `Session` value.
 - `Run` keeps its signature. Callers that need `Say` or `Release` on one of several calls on the same `Session` should use `Start` and the `*Call` it returns.
 - `session.EntryKind` and `session.EndReason` have new values (`EntrySay`, `EntryResume`, `EndReleased`); a `switch` over them that treats unknown values as an error needs the new cases.
+
+## v0.2.0 to v0.2.1
+
+Everything in v0.2.1 is additive except two changes to `Say`:
+
+- `Say` no longer waits forever for marks the line never reports. It gives up once the audio's length plus `session.DefaultSayMargin` (3 s) has passed, and counts the line as not heard. Use `SayWith` and `SayOptions{Timeout, HeardOnTimeout}` to change either.
+- The caller can't barge into a `Say` line until its last mark is reported (or the wait times out). In v0.2.0 barge-in was blocked only while the line's audio was being sent.

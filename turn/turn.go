@@ -60,10 +60,15 @@ func Run(ctx context.Context, d Deps, in Input) (Result, error) {
 				return r.res, err
 			}
 		}
-		r.res.Transcript = strings.TrimSpace(tr.Text)
+		tr.Text = strings.TrimSpace(tr.Text)
+		r.res.Transcript = tr.Text
+		r.res.Language, r.res.Confidence, r.res.NoSpeechProb = tr.Language, tr.Confidence, tr.NoSpeechProb
 		r.res.Timing.Transcribed = r.since()
 		if r.res.Transcript != "" && d.Ignore != nil && d.Ignore(tr) {
 			r.res.Ignored = true
+		}
+		if d.OnTranscribed != nil {
+			d.OnTranscribed(tr)
 		}
 		if d.OnTranscript != nil {
 			d.OnTranscript(r.res.Transcript)

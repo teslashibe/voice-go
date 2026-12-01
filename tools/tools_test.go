@@ -28,3 +28,14 @@ func TestBatchFuncCallSendsABatchOfOne(t *testing.T) {
 		t.Fatalf("missing result: %v", err)
 	}
 }
+
+func TestBatchReportGoesToOnResultAndIsSafeWithout(t *testing.T) {
+	tools.Batch{}.Report(0, tools.Result{Content: "nobody listening"}) // must not panic
+	var gotI int
+	var got tools.Result
+	b := tools.Batch{OnResult: func(i int, r tools.Result) { gotI, got = i, r }}
+	b.Report(1, tools.Result{Content: `{"ok":true}`})
+	if gotI != 1 || got.Content != `{"ok":true}` {
+		t.Fatalf("OnResult got %d %+v", gotI, got)
+	}
+}

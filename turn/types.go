@@ -119,6 +119,11 @@ type Deps struct {
 
 	// OnTranscript is called with the caller's words once they are known.
 	OnTranscript func(text string)
+	// OnTranscribed is called with the whole transcript once the caller's
+	// words are known, just before OnTranscript: the text (trimmed) and the
+	// language, confidence and no-speech probability the transcriber gave.
+	// When Input.Text was set nothing was transcribed and only Text is set.
+	OnTranscribed func(tr stt.Transcript)
 	// OnSentence is called just before a sentence's mark is played.
 	OnSentence func(Sentence)
 	// OnToolCall is called as each tool request is sent.
@@ -221,6 +226,12 @@ type Result struct {
 	VoiceErr  error // the first voice error, if any; the turn carries on past it
 	// Ignored is set when Deps.Ignore turned the caller's words down.
 	Ignored bool
+	// Language, Confidence and NoSpeechProb are what the transcriber said
+	// about the caller's words, as in stt.Transcript: empty or nil when it
+	// didn't say, or when Input.Text was given instead of audio.
+	Language     string
+	Confidence   *float64
+	NoSpeechProb *float64
 }
 
 // EstimateSpeech guesses how long text takes to say, for lines whose audio

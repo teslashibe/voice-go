@@ -29,6 +29,24 @@ type Batch struct {
 	// calls: the system prompt, the history, the caller's words, and last
 	// the assistant message holding Calls. It is a copy the tool may keep.
 	Messages []llm.Message
+	// OnResult, when set, takes one call's answer as soon as it is known,
+	// before CallBatch returns: i is the call's index in Calls. A turn sets
+	// it, so a call that answers early counts as answered at once (its
+	// Delayed lines stop and its Complete line is said) while the request
+	// still goes out as one batch. The first answer for a call is final:
+	// later ones, and CallBatch's own result for that call, are ignored, as
+	// is anything given after CallBatch returns. It is safe to call from any
+	// goroutine and doesn't block. It is nil when nobody wants results
+	// early, so call it through Report. A BatchCaller that never calls it
+	// works as before: every result counts once CallBatch returns.
+	OnResult func(i int, r Result)
+}
+
+// Report gives OnResult the answer to call i, when OnResult is set.
+func (b Batch) Report(i int, r Result) {
+	if b.OnResult != nil {
+		b.OnResult(i, r)
+	}
 }
 
 // Result is the answer to one call in a Batch.
@@ -47,7 +65,9 @@ type BatchCaller interface {
 	Tools
 	// CallBatch answers every call in b, returning one Result per call in
 	// the same order. An error fails every call the results don't answer;
-	// a slice shorter than b.Calls fails the calls it leaves out.
+	// a slice shorter than b.Calls fails the calls it leaves out. Answers
+	// given earlier through b.Report stand, whatever CallBatch returns for
+	// those calls.
 	CallBatch(ctx context.Context, b Batch) ([]Result, error)
 }
 

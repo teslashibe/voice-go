@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/teslashibe/voice-go/llm"
+	"github.com/teslashibe/voice-go/stt"
 	"github.com/teslashibe/voice-go/turn"
 )
 
@@ -50,6 +51,12 @@ type CallerTurn struct {
 	// DuringTool is set for words said while a tool ran; they join the
 	// model's next round.
 	DuringTool bool
+	// Language, Confidence and NoSpeechProb are what the transcriber said
+	// about the words, as in stt.Transcript: empty or nil when it didn't
+	// say.
+	Language     string
+	Confidence   *float64
+	NoSpeechProb *float64
 }
 
 // BotEntry is one sentence the agent sent to the line.
@@ -97,6 +104,12 @@ type CallEnded struct {
 	At     time.Duration
 	Reason EndReason
 	Err    error
+}
+
+// callerTurn is a CallerTurn for words the transcriber gave in tr.
+func callerTurn(text string, tr stt.Transcript, start, end time.Duration) CallerTurn {
+	return CallerTurn{Text: text, Start: start, End: end,
+		Language: tr.Language, Confidence: tr.Confidence, NoSpeechProb: tr.NoSpeechProb}
 }
 
 func (CallerTurn) event()  {}

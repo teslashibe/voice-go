@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/teslashibe/voice-go/fillers"
@@ -37,9 +38,10 @@ type outcome struct {
 // Each runs on its own context, cut only by its own timeout, so a cancelled
 // turn still gets (and reports) every result. When Deps.Tools is a
 // tools.BatchCaller the round goes in one CallBatch request carrying convo,
-// the conversation so far; each call still keeps its own timeout. While they
-// run the turn speaks the tools' Delayed, Complete and Failed lines and the
-// wait fillers.
+// the conversation so far; each call still keeps its own timeout, and a call
+// the batch reports early through tools.Batch.OnResult counts as answered
+// then, not when the whole batch returns. While they run the turn speaks the
+// tools' Delayed, Complete and Failed lines and the wait fillers.
 func (r *run) runTools(calls []llm.ToolCall, convo []llm.Message) []llm.Message {
 	n := len(calls)
 	results := make(chan outcome, n)
@@ -99,10 +101,33 @@ func (r *run) runTools(calls []llm.ToolCall, convo []llm.Message) []llm.Message 
 		}
 	}
 	if isBatch {
-		b := tools.Batch{Calls: append([]llm.ToolCall(nil), calls...), Messages: append([]llm.Message(nil), convo...)}
+		// Each call is answered once: by OnResult as it arrives, or by what
+		// CallBatch returns. results holds n, so neither path ever blocks.
+		var mu sync.Mutex
+		early := make([]bool, n)
+		over := false
+		onResult := func(i int, res tools.Result) {
+			mu.Lock()
+			if over || i < 0 || i >= n || early[i] {
+				mu.Unlock()
+				return
+			}
+			early[i] = true
+			mu.Unlock()
+			results <- outcome{i: i, content: res.Content, err: res.Err}
+		}
+		b := tools.Batch{Calls: append([]llm.ToolCall(nil), calls...), Messages: append([]llm.Message(nil), convo...),
+			OnResult: onResult}
 		go func() {
 			rs, err := batch.CallBatch(batchCtx, b)
+			mu.Lock()
+			over = true
+			gave := append([]bool(nil), early...)
+			mu.Unlock()
 			for i := range calls {
+				if gave[i] {
+					continue
+				}
 				o := outcome{i: i}
 				switch {
 				case i < len(rs):
