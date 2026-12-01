@@ -2,7 +2,9 @@ package turn
 
 import (
 	"context"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/teslashibe/voice-go/fillers"
 	"github.com/teslashibe/voice-go/llm"
@@ -54,6 +56,12 @@ type ToolLines struct {
 	Delayed []DelayedLine
 	// Failed is spoken when the tool returns an error or times out.
 	Failed string
+	// Complete is spoken when the tool answers without an error, once per
+	// round however many calls of the tool answered.
+	Complete string
+	// Filler is this tool's filler: spoken once per round when the model
+	// names the tool and it has no Start line. Empty uses Input.Filler.
+	Filler string
 	// Timeout bounds the call; zero uses Input.ToolTimeout.
 	Timeout time.Duration
 }
@@ -126,6 +134,23 @@ type Deps struct {
 	// CallerSpeaking reports whether the caller is speaking now. Wait
 	// fillers stop for the rest of a tool wait once it does.
 	CallerSpeaking func() bool
+	// LastCallerSpeech reports when the caller was last heard speaking (zero
+	// when never). Wait fillers stop for the rest of a tool wait once the
+	// caller has spoken at any point since the wait began, not only when a
+	// filler falls due mid-speech.
+	LastCallerSpeech func() time.Time
+	// LineDuration reports how long a fixed line's audio lasts when it is
+	// known (a session passes its line cache's). The wait-filler guard uses
+	// it, and EstimateSpeech when it is nil or doesn't know the line.
+	LineDuration func(text, lang string) (time.Duration, bool)
+	// OtherAudio reports how long audio the turn didn't send itself (such
+	// as a line a session was asked to say) still has to play. Wait
+	// fillers wait for it as they wait for the turn's own audio.
+	OtherAudio func() time.Duration
+	// Ignore, when set, is asked about the caller's words before the model
+	// is called. When it says true they are treated as nothing said: no
+	// model call, and Result.Ignored is set.
+	Ignore func(tr stt.Transcript) bool
 }
 
 // Input is everything a turn needs.
@@ -160,6 +185,12 @@ type Input struct {
 	Fallback string
 	// ID prefixes the turn's mark names ("ID.1", "ID.2", ...).
 	ID string
+	// Opening makes the agent speak first: nothing is transcribed and no
+	// caller words are sent, so the model answers from the system prompt
+	// and History alone. Text, when set, is sent to the model as a user
+	// message for this turn only and left out of Result.Messages (some chat
+	// templates need one). Tools are not offered.
+	Opening bool
 }
 
 // Timing is how long each stage took, from the decided end of turn.
@@ -188,4 +219,13 @@ type Result struct {
 	Fallback  FallbackCause
 	Cancelled bool
 	VoiceErr  error // the first voice error, if any; the turn carries on past it
+	// Ignored is set when Deps.Ignore turned the caller's words down.
+	Ignored bool
+}
+
+// EstimateSpeech guesses how long text takes to say, for lines whose audio
+// length isn't known: about 15 characters a second, and never under 300 ms.
+func EstimateSpeech(text string) time.Duration {
+	n := utf8.RuneCountInString(strings.TrimSpace(text))
+	return max(time.Duration(n)*time.Second/15, 300*time.Millisecond)
 }

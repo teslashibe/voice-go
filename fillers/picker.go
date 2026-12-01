@@ -15,6 +15,14 @@ type Picker struct {
 	rnd  *rand.Rand
 	last string
 	next map[string]int // in-order position, by the tool whose phrase list is in use
+	peek map[string]pick
+}
+
+// pick is a chosen phrase not yet taken by Next.
+type pick struct {
+	text string
+	key  string
+	pos  int // the in-order position after it
 }
 
 // NewPicker returns a Picker for cfg. src seeds shuffling; nil uses a random
@@ -23,7 +31,7 @@ func NewPicker(cfg Config, src rand.Source) *Picker {
 	if src == nil {
 		src = rand.NewPCG(rand.Uint64(), rand.Uint64())
 	}
-	return &Picker{cfg: cfg, rnd: rand.New(src), next: map[string]int{}}
+	return &Picker{cfg: cfg, rnd: rand.New(src), next: map[string]int{}, peek: map[string]pick{}}
 }
 
 // Settings returns the filler settings for a tool, or false when it gets no
@@ -49,30 +57,66 @@ func (p *Picker) NewWait(tool string) {
 }
 
 // Next returns the next phrase for a tool, or false when fillers are off for
-// it or the only phrase left would repeat the last one.
+// it or the only phrase left would repeat the last one. After Peek it
+// returns the phrase Peek showed.
 func (p *Picker) Next(tool string) (string, bool) {
 	s, ok := p.Settings(tool)
 	if !ok {
 		return "", false
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	c, ok := p.peek[tool]
+	delete(p.peek, tool)
+	if !ok || c.text == p.last {
+		if c, ok = p.choose(tool, s); !ok {
+			return "", false
+		}
+	}
+	p.last = c.text
+	if s.Order == InOrder {
+		p.next[c.key] = c.pos
+	}
+	return c.text, true
+}
+
+// Peek returns the phrase the next call to Next will return for a tool,
+// without taking it, so a caller can check how long it is before deciding
+// to say it.
+func (p *Picker) Peek(tool string) (string, bool) {
+	s, ok := p.Settings(tool)
+	if !ok {
+		return "", false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if c, ok := p.peek[tool]; ok && c.text != p.last {
+		return c.text, true
+	}
+	c, ok := p.choose(tool, s)
+	if !ok {
+		return "", false
+	}
+	p.peek[tool] = c
+	return c.text, true
+}
+
+// choose picks a phrase other than the last one. p.mu is held.
+func (p *Picker) choose(tool string, s Settings) (pick, bool) {
 	key := ""
 	if t, ok := p.cfg.PerTool[tool]; ok && len(t.Lines) > 0 {
 		key = tool
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	n := len(s.Lines)
 	if s.Order == InOrder {
 		start := p.next[key]
 		for k := 0; k < n; k++ {
 			i := (start + k) % n
 			if s.Lines[i] != p.last {
-				p.next[key] = (i + 1) % n
-				p.last = s.Lines[i]
-				return p.last, true
+				return pick{text: s.Lines[i], key: key, pos: (i + 1) % n}, true
 			}
 		}
-		return "", false
+		return pick{}, false
 	}
 	var cands []string
 	for _, l := range s.Lines {
@@ -81,8 +125,7 @@ func (p *Picker) Next(tool string) (string, bool) {
 		}
 	}
 	if len(cands) == 0 {
-		return "", false
+		return pick{}, false
 	}
-	p.last = cands[p.rnd.IntN(len(cands))]
-	return p.last, true
+	return pick{text: cands[p.rnd.IntN(len(cands))], key: key}, true
 }

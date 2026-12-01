@@ -52,6 +52,12 @@ type Request struct {
 	MaxTokens int
 	// Temperature is sent when set; nil leaves the server's default.
 	Temperature *float64
+	// Extra holds more top-level fields for the request body, for options
+	// the client has no field for, such as a server's cache salt. A field
+	// the client already sends (model, messages, stream, max_tokens, the
+	// reasoning settings and any other it set) keeps the client's value,
+	// and Extra's entry for it is dropped. Each value must encode as JSON.
+	Extra map[string]any
 }
 
 // Event is one piece of a streamed answer. Exactly one field is set.

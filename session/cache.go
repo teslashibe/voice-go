@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/teslashibe/voice-go/tts"
 	"github.com/teslashibe/voice-go/turn"
@@ -38,6 +39,22 @@ func (c *LineCache) Has(text, lang string) bool {
 	defer c.mu.Unlock()
 	_, ok := c.lines[cacheKey{text, lang}]
 	return ok
+}
+
+// Duration reports how long text's cached audio for lang plays, and false
+// when it isn't cached.
+func (c *LineCache) Duration(text, lang string) (time.Duration, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	chunks, ok := c.lines[cacheKey{text, lang}]
+	if !ok {
+		return 0, false
+	}
+	n := 0
+	for _, pcm := range chunks {
+		n += len(pcm)
+	}
+	return time.Duration(n) * time.Second / tts.SampleRate, true
 }
 
 // Speak replays text from memory, or synthesizes it, streaming the audio as

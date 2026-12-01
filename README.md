@@ -69,9 +69,9 @@ With Fiber v3 and `github.com/gofiber/contrib/v3/websocket`, pass the handler's 
 
 ## Status
 
-v0.1.0 is the first public version
+v0.2.0 is the current version
 
-Every package is tested with fakes and synthetic audio, including the race detector; the first live phone line moves onto it next.
+It adds what a live clinic line needed from v0.1: wait fillers with a keep-alive and per-tool phrases, batch tool calls with the conversation, a text end-of-turn check that can end a turn early, `Say` and `Release` for transfers that keep the line, a hallucination filter, an echo guard, a Smart Turn pool for concurrent calls, and transcript language and confidence. Every package is tested with fakes and synthetic audio under the race detector. See [CHANGELOG.md](CHANGELOG.md).
 
 Planned: ElevenLabs realtime speech to text with a batch fallback, local sherpa-onnx models, a per-turn telemetry schema with Prometheus metrics, and the replay harness that scores a pipeline against recorded calls.
 

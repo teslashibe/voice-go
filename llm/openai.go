@@ -251,6 +251,9 @@ func (c *OpenAI) post(ctx context.Context, s server, msgs []Message, req Request
 	if err != nil {
 		return nil, err
 	}
+	if body, err = withExtra(body, req.Extra); err != nil {
+		return nil, err
+	}
 	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, s.url+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -268,6 +271,29 @@ func (c *OpenAI) post(ctx context.Context, s server, msgs []Message, req Request
 		return nil, &statusError{code: resp.StatusCode}
 	}
 	return resp, nil
+}
+
+// withExtra adds extra's fields to the JSON object body, leaving every
+// field body already has as it is.
+func withExtra(body []byte, extra map[string]any) ([]byte, error) {
+	if len(extra) == 0 {
+		return body, nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return nil, err
+	}
+	for k, v := range extra {
+		if _, set := fields[k]; set {
+			continue
+		}
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return nil, fmt.Errorf("llm: extra field %q: %w", k, err)
+		}
+		fields[k] = raw
+	}
+	return json.Marshal(fields)
 }
 
 // reasoning puts the reasoning setting in b the way ReasoningStyle says.

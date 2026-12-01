@@ -35,3 +35,16 @@ For code that used the private packages voice-go came from: only the import path
 - `llm.OpenAI`: `APIKey`, `ReasoningStyle` and `ReasoningEffort`, `BackupURL`, `BackupModel`, `BackupAPIKey`, `ResponseHeaderTimeout`, and `NewHTTPClient`.
 - `audio`: `NewResampler` for chunked audio.
 - `vad`: `NewRMS`, a pure-Go detector that needs no ONNX Runtime.
+
+## v0.1 to v0.2.0
+
+Almost everything in v0.2.0 is a new field, type or method. These are the changes that can alter how existing code behaves:
+
+- `session.BargeIn.MinWords` set to zero (or left unset) now means voice alone interrupts: the agent stops once the caller has spoken over it for `MinVoice`, with no transcript and so no backchannel check. In v0.1 zero meant one word. To keep v0.1's behaviour, set `MinWords: session.DefaultMinWords`.
+- After a barge-in that transcribes to nothing, the agent now picks up again after `BargeIn.ResumeAfter` (1.5 s by default), repeating the cut sentence. Set `ResumeAfter` to a negative duration to stay silent as before.
+- The session resets the voice activity detector after each caller turn. Detectors whose `Reset` does more than clear per-turn state should keep their per-line state elsewhere (`vad.RMS` already does).
+- Wait fillers now stop for the rest of a tool wait once the caller has spoken at any point during it, and a filler is skipped when its audio would still be playing as a Delayed line falls due. Expect fewer fillers in those cases.
+- If the `Tools` a turn is given also has a `CallBatch(ctx, tools.Batch) ([]tools.Result, error)` method, the turn now sends each round through it instead of `Call`.
+- `session.Session` now holds a mutex to track its running calls. Keep using the `*Session` that `New` returns; don't copy a `Session` value.
+- `Run` keeps its signature. Callers that need `Say` or `Release` on one of several calls on the same `Session` should use `Start` and the `*Call` it returns.
+- `session.EntryKind` and `session.EndReason` have new values (`EntrySay`, `EntryResume`, `EndReleased`); a `switch` over them that treats unknown values as an error needs the new cases.

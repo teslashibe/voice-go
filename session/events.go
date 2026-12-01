@@ -15,6 +15,7 @@ const (
 	EndSilenceTimeout EndReason = "silence_timeout" // nobody spoke for SilenceTimeout
 	EndMaxDuration    EndReason = "max_duration"    // the call reached MaxDuration
 	EndCancelled      EndReason = "cancelled"       // Run's context ended
+	EndReleased       EndReason = "released"        // Release handed the line back without hanging up
 	EndError          EndReason = "error"           // the session could not go on
 )
 
@@ -30,6 +31,8 @@ const (
 	EntryFirst      EntryKind = "first"
 	EntryIdle       EntryKind = "idle"
 	EntryClosing    EntryKind = "closing"
+	EntrySay        EntryKind = "say"    // a line asked for with Say
+	EntryResume     EntryKind = "resume" // picking up after a barge-in that came to nothing
 )
 
 // Event is something that happened on a call. Times are from call start.

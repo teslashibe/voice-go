@@ -1,0 +1,43 @@
+# Changelog
+
+## v0.2.0
+
+### turn, tools and fillers
+
+- `turn.ToolLines.Complete`: a line said when the tool answers without an error, once per round.
+- `turn.ToolLines.Filler`: a filler for one tool; `Input.Filler` stays the default for tools without their own.
+- `tools.BatchCaller`, `tools.Batch`, `tools.Result`, `tools.BatchFunc` and `tools.ErrNoResult`: a `Tools` that implements `CallBatch` gets every call of a round in one request, with the conversation so far. Each call keeps its own timeout. Plain `tools.Tools` works as before.
+- `turn.Deps.LastCallerSpeech`: wait fillers stop for the rest of a tool wait once the caller has spoken at any point during it, not only when speech is under way as a filler falls due.
+- `fillers.Config.KeepAlive` and `fillers.Tool.KeepAlive` (`keep_alive` in YAML and JSON, `Settings.KeepAlive`): past `Max`, the next phrase is said whenever agent audio has been quiet that long, until the tool answers, fails or times out. Zero stops at `Max` as before.
+- The wait-filler guard skips a filler whose audio would still be playing (plus 500 ms) when one of the tool's Delayed lines falls due, so Delayed lines are heard on time. It uses `turn.Deps.LineDuration` (a session passes `LineCache.Duration`) or `turn.EstimateSpeech`.
+- `fillers.Picker.Peek` shows the phrase `Next` will return without taking it.
+- `turn.Input.Opening`: a turn with no caller words, where the model speaks first; `Input.Text` is then an optional user message for that request only.
+- `turn.Deps.Ignore` and `Result.Ignored`: turn down the caller's words before the model is called.
+- `turn.Deps.OtherAudio`: audio the turn didn't send (a `Say` line); wait fillers wait for it.
+
+### stt, llm, tts and vad
+
+- `stt.Transcript.Language` holds the language the server reports; set `OpenAI.VerboseJSON` to ask for `response_format=verbose_json`, which carries it (servers that ignore it still work).
+- `stt.Transcript.Confidence` and `stt.Transcript.NoSpeechProb` (`*float64`, nil when unknown) come from verbose_json segment scores, weighted by segment length.
+- `llm.Request.Extra` merges extra top-level fields (such as a cache salt) into the request body without ever overriding a field the client sets.
+- `tts.Zonos3.APIKey` sends a bearer token on every request, retries included, like `Kokoro.APIKey`.
+- `vad.SmartTurnPool` (`NewSmartTurnPool(modelPath, size)`) is a Smart Turn detector that is safe for concurrent calls: each call gets its own session, and calls wait when all are busy (`ProbContext`, `Size`, `Close`, `ErrPoolClosed`).
+- `vad.LoudnessGate` (`NewLoudnessGate(d, minLevel)`) wraps any Detector and scores frames under a minimum RMS level as 0; zero keeps the old behaviour.
+
+### session
+
+- `BargeIn.InterruptPhrases`: words that always interrupt the agent, whatever `MinWords`, `AckPhrases` and the echo check say.
+- `BargeIn.Backoff`: how long after a barge-in clears the line the agent waits before its audio starts again. `BotEntry.At` reports when the audio really went out.
+- `Config.FirstMessageFromModel` and `Config.FirstMessagePrompt`: the model writes the greeting at connect; its sentences are `EntryFirst` and join the history.
+- `Idle.KeepCount`: keep the idle-line count when the caller speaks. The default still resets it.
+- `BargeIn.MinWords == 0` now means voice alone interrupts after `MinVoice`, with no transcript. `DefaultMinWords` (1) gives v0.1's default. Not additive: see MIGRATING.md.
+- `Session.Start` returns a `*Call` with `Wait`, `Done`, `Say` and `Release`; `Run` is `Start` then `Wait`. `Session.Say` and `Session.Release` act on the session's only running call (`ErrNoCall`, `ErrManyCalls`).
+- `Call.Release` / `Session.Release`: end the model's part of the call without hanging up; `Run` returns the new `EndReleased` with the line still up.
+- `Call.Say` / `Session.Say`: say a line through the session's voice, marks and line cache, report it as a `BotEntry` of the new kind `EntrySay`, add what was heard to the history, and return once the caller has heard it (`ErrNotHeard`, `ErrCallEnded`, or ctx's error otherwise).
+- `Config.EndOfTurnCheck` and `Config.EndOfTurnCheckPause` (with `TurnCheck`, `TurnDecision`, `TurnWait`, `TurnEndNow`, `TurnKeepListening`, `DefaultEndOfTurnCheckPause`): a hook asked at a short pause (250 ms by default, settable to 200 ms or less) with the caller's words so far, the agent's last heard line and the audio, which can end the turn before the silence rule, leave it to the silence rule, or keep listening past it. If the silence rule fires while the check for that pause is still out, the turn waits for its answer, up to `EndOfTurnWait` from the end of speech: end-now, wait or a failed transcript end the turn at once, keep-listening runs to the cap or new speech, and no answer ends it at the cap. `EndOfTurn` is unchanged.
+- `Config.IgnoreTexts` and `Config.MinConfidence`: caller words said into quiet that match a listed text (ignoring case and punctuation), or whose `stt.Transcript.Confidence` is below the minimum, get no reply and are reported as `CallerTurn` with `Ignored` set.
+- `BargeIn.ResumeAfter` and `BargeIn.ResumeLine` (with `DefaultResumeAfter`, 1.5 s, and the new kind `EntryResume`): when a barge-in transcribes to nothing (or only to `IgnoreTexts`) and no caller turn follows, the agent repeats the cut sentence, or says `ResumeLine`, after the window. On by default; a negative `ResumeAfter` turns it off.
+- The voice activity detector is reset (`vad.Detector.Reset`) after each caller turn, so its state doesn't carry from one turn to the next.
+- `BargeIn.EchoThreshold` (with `DefaultEchoThreshold`, 0.6): an interruption is ignored when more than that share of its words appear in the sentence the agent is saying or just said. Zero, the default, turns the check off.
+- `LineCache.Duration` reports a cached line's length.
+- `Config.FixedLines` now also lists `ToolLines` `Complete` and `Filler` lines and `BargeIn.ResumeLine`.

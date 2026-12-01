@@ -11,6 +11,7 @@
 //	first: 2.5s
 //	every: 4s
 //	max: 3
+//	keep_alive: 8s
 //	per_tool:
 //	  end_call:
 //	    off: true
@@ -63,6 +64,11 @@ type Config struct {
 	Every Duration `json:"every,omitempty"`
 	// Max is the most fillers in one tool wait.
 	Max int `json:"max,omitempty"`
+	// KeepAlive, when above zero, goes on past Max: once Max fillers have
+	// been said, the next phrase is said whenever the agent's audio has been
+	// quiet this long, until the tool answers, fails or times out. Zero stops
+	// at Max.
+	KeepAlive Duration `json:"keep_alive,omitempty"`
 	// PerTool overrides any of the above for one tool, by tool name.
 	PerTool map[string]Tool `json:"per_tool,omitempty"`
 }
@@ -77,6 +83,8 @@ type Tool struct {
 	First Duration `json:"first,omitempty"`
 	Every Duration `json:"every,omitempty"`
 	Max   int      `json:"max,omitempty"`
+	// KeepAlive overrides Config.KeepAlive for this tool.
+	KeepAlive Duration `json:"keep_alive,omitempty"`
 }
 
 // UnmarshalJSON reads a per-tool override and rejects unknown keys. YAML 1.1
@@ -117,6 +125,9 @@ type Settings struct {
 	First time.Duration
 	Every time.Duration
 	Max   int
+	// KeepAlive is the quiet gap after which a phrase is said past Max;
+	// zero means none past Max.
+	KeepAlive time.Duration
 }
 
 // Defaults returns c with First, Every and Max filled in where unset, and
@@ -141,7 +152,8 @@ func (c Config) Defaults() Config {
 // fillers are off for that tool or there are no phrases.
 func (c Config) For(tool string) (Settings, bool) {
 	c = c.Defaults()
-	s := Settings{Lines: c.Lines, Order: c.Order, First: time.Duration(c.First), Every: time.Duration(c.Every), Max: c.Max}
+	s := Settings{Lines: c.Lines, Order: c.Order, First: time.Duration(c.First), Every: time.Duration(c.Every), Max: c.Max,
+		KeepAlive: time.Duration(c.KeepAlive)}
 	if t, ok := c.PerTool[tool]; ok {
 		if t.Off {
 			return Settings{}, false
@@ -161,6 +173,9 @@ func (c Config) For(tool string) (Settings, bool) {
 		if t.Max != 0 {
 			s.Max = t.Max
 		}
+		if t.KeepAlive != 0 {
+			s.KeepAlive = time.Duration(t.KeepAlive)
+		}
 	}
 	if len(s.Lines) == 0 || s.Max <= 0 {
 		return Settings{}, false
@@ -170,7 +185,7 @@ func (c Config) For(tool string) (Settings, bool) {
 
 // Validate checks the config and names the key at fault.
 func (c Config) Validate() error {
-	if err := check("", c.Lines, c.Order, c.First, c.Every, c.Max, c.Defaults().Every); err != nil {
+	if err := check("", c.Lines, c.Order, c.First, c.Every, c.KeepAlive, c.Max, c.Defaults().Every); err != nil {
 		return err
 	}
 	for name, t := range c.PerTool {
@@ -185,7 +200,7 @@ func (c Config) Validate() error {
 		if max == 0 {
 			max = c.Defaults().Max
 		}
-		if err := check("per_tool."+name+".", t.Lines, t.Order, t.First, t.Every, t.Max, every); err != nil {
+		if err := check("per_tool."+name+".", t.Lines, t.Order, t.First, t.Every, t.KeepAlive, t.Max, every); err != nil {
 			return err
 		}
 		if max > 1 && every <= 0 {
@@ -195,7 +210,7 @@ func (c Config) Validate() error {
 	return nil
 }
 
-func check(prefix string, lines []string, order Order, first, every Duration, max int, effEvery Duration) error {
+func check(prefix string, lines []string, order Order, first, every, keepAlive Duration, max int, effEvery Duration) error {
 	for i, l := range lines {
 		t := strings.TrimSpace(l)
 		if t == "" {
@@ -215,6 +230,9 @@ func check(prefix string, lines []string, order Order, first, every Duration, ma
 	}
 	if every < 0 {
 		return fmt.Errorf("fillers: %severy: negative", prefix)
+	}
+	if keepAlive < 0 {
+		return fmt.Errorf("fillers: %skeep_alive: negative", prefix)
 	}
 	if max < 0 {
 		return fmt.Errorf("fillers: %smax: negative", prefix)

@@ -48,6 +48,9 @@ type Zonos3 struct {
 	BaseURL string            // ends in /v1
 	Voices  map[string]string // language code to a reference clip path on the server
 	HTTP    *http.Client
+	// APIKey, when set, is sent as a bearer token on every request, the
+	// retry included, for hosted servers.
+	APIKey string
 	// HeaderTimeout is how long each request waits for the response
 	// headers, from when it is sent. Once they arrive the wait is over, so a
 	// long sentence still streams; bound the whole call with ctx. Zero uses
@@ -127,6 +130,9 @@ func (z *Zonos3) request(ctx context.Context, body []byte) (*http.Response, pcmF
 		return nil, pcmFormat{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if z.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+z.APIKey)
+	}
 	hc := z.HTTP
 	if hc == nil {
 		hc = http.DefaultClient

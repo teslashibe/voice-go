@@ -151,6 +151,7 @@ type rig struct {
 	done   chan session.EndReason
 	before int
 	start  time.Time
+	sess   *session.Session
 }
 
 func newRig(t *testing.T, manualMarks bool, reply func(int, llm.Request) []llm.Event) *rig {
@@ -163,6 +164,7 @@ func newRig(t *testing.T, manualMarks bool, reply func(int, llm.Request) []llm.E
 		Detector:     func() (vad.Detector, error) { return detector{}, nil },
 		SystemPrompt: "You answer the phone for a small office.", Language: "en",
 		Clock: r.clock, Observer: r.observe,
+		BargeIn: session.BargeIn{MinWords: session.DefaultMinWords}, // v0.1's default; zero is voice alone
 	}
 	return r
 }
@@ -178,6 +180,7 @@ func (r *rig) run() {
 	if err != nil {
 		r.t.Fatal(err)
 	}
+	r.sess = s
 	go func() {
 		reason, _ := s.Run(context.Background(), r.line)
 		r.done <- reason

@@ -86,6 +86,20 @@ func (s *speaker) busyFor(now time.Time) time.Duration {
 	return 0
 }
 
+// quietFor says how long the turn's agent audio has been over, or zero
+// while it plays or is still being made.
+func (s *speaker) quietFor(now time.Time) time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pending > 0 || s.audioEnd.After(now) {
+		return 0
+	}
+	if s.audioEnd.IsZero() {
+		return now.Sub(s.r.start)
+	}
+	return now.Sub(s.audioEnd)
+}
+
 func (s *speaker) loop() {
 	defer close(s.done)
 	for it := range s.queue {

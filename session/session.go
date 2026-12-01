@@ -16,6 +16,7 @@ import (
 	"github.com/teslashibe/voice-go/audio"
 	"github.com/teslashibe/voice-go/fillers"
 	"github.com/teslashibe/voice-go/llm"
+	"github.com/teslashibe/voice-go/stt"
 	"github.com/teslashibe/voice-go/tts"
 	"github.com/teslashibe/voice-go/turn"
 	"github.com/teslashibe/voice-go/vad"
@@ -28,10 +29,13 @@ const preroll = 300 * time.Millisecond
 // maxUtterance caps how much of one utterance is kept.
 const maxUtterance = 120 * time.Second
 
-// Session runs calls with one Config. It holds no per-call state, so one
-// Session can run many calls at once.
+// Session runs calls with one Config. Its calls share nothing but the
+// config and the line cache, so one Session can run many calls at once.
 type Session struct {
 	cfg Config
+
+	mu    sync.Mutex
+	calls map[*Call]bool // calls running now
 }
 
 // New checks cfg, fills in defaults and returns a Session.
@@ -40,7 +44,7 @@ func New(cfg Config) (*Session, error) {
 		return nil, err
 	}
 	cfg.defaults()
-	return &Session{cfg: cfg}, nil
+	return &Session{cfg: cfg, calls: map[*Call]bool{}}, nil
 }
 
 // Config returns the session's config with defaults filled in.
@@ -48,35 +52,47 @@ func (s *Session) Config() Config { return s.cfg }
 
 // Run runs one call on line until it ends, and says why. The error is set
 // only when the session could not go on (EndError). Run hangs up the line
-// when the session ends the call; every goroutine it started has finished
-// when it returns, including tool calls still running when the line closed.
+// when the session ends the call, but not after Release; every goroutine it
+// started has finished when it returns, including tool calls still running
+// when the line closed.
 func (s *Session) Run(ctx context.Context, line Line) (EndReason, error) {
+	cl, err := s.Start(ctx, line)
+	if err != nil {
+		return EndError, err
+	}
+	return cl.Wait()
+}
+
+func (s *Session) newCall(ctx context.Context, line Line) (*call, error) {
 	cfg := &s.cfg
 	rate := line.SampleRate()
 	if rate <= 0 {
-		return EndError, fmt.Errorf("session: line sample rate %d", rate)
+		return nil, fmt.Errorf("session: line sample rate %d", rate)
 	}
 	det, err := cfg.Detector()
 	if err != nil {
-		return EndError, fmt.Errorf("session: detector: %w", err)
+		return nil, fmt.Errorf("session: detector: %w", err)
 	}
 	c := &call{
 		cfg: cfg, line: line, rate: rate, clock: cfg.Clock, det: det,
-		ep:     vad.NewEndpointer(cfg.Endpointer),
-		in:     newStreamResampler(rate, 16000),
-		ev:     make(chan any, 256),
-		quit:   make(chan struct{}),
-		marks:  map[string]markInfo{},
-		heard:  map[string]bool{},
-		picker: fillers.NewPicker(cfg.WaitFillers, cfg.Rand),
+		ep:         vad.NewEndpointer(cfg.Endpointer),
+		in:         newStreamResampler(rate, 16000),
+		ev:         make(chan any, 256),
+		quit:       make(chan struct{}),
+		marks:      map[string]markInfo{},
+		heard:      map[string]bool{},
+		picker:     fillers.NewPicker(cfg.WaitFillers, cfg.Rand),
+		sayWait:    map[string]*job{},
+		droppedSay: map[string]bool{},
 	}
 	c.ctx, c.cancel = context.WithCancel(context.WithoutCancel(ctx))
-	return c.run(ctx)
+	return c, nil
 }
 
 type markInfo struct {
 	s    turn.Sentence
 	kind EntryKind
+	seq  int // order the mark was queued in
 }
 
 type job struct {
@@ -88,6 +104,11 @@ type job struct {
 	cancel        context.CancelFunc
 	utt           *utterance
 	cut           bool
+	text          string  // a line job's text
+	opening       bool    // a turn that speaks first (FirstMessageFromModel)
+	say           *sayReq // the request a Say job answers
+	sayPending    int     // its marks not yet heard
+	sayErr        error
 
 	mu    sync.Mutex
 	notes map[string]turn.Sentence
@@ -117,6 +138,11 @@ type utterance struct {
 	lastCheck      time.Duration
 	pausing        bool // the end-of-turn hook said the caller isn't done
 	pauseGen       int
+	checkedVoice   time.Duration // the speech end EndOfTurnCheck was last asked about
+	checkPending   bool          // that check hasn't answered yet
+	awaitCheck     bool          // pausing until that check answers (or EndOfTurnWait)
+	keepAt         time.Duration // EndOfTurnCheck said keep listening at the pause after this speech end
+	keep           bool
 }
 
 type pendingTurn struct {
@@ -137,8 +163,25 @@ type sttDone struct {
 	utt   *utterance
 	final bool
 	text  string
+	conf  *float64
 	err   error
 }
+
+type checkDone struct {
+	utt      *utterance
+	at       time.Duration // the speech end it was asked about
+	text     string
+	conf     *float64
+	decision TurnDecision
+	failed   bool // the transcript failed; the hook was not asked
+}
+
+type sayReq struct {
+	text string
+	done chan error // buffered; answered once
+}
+
+type releaseReq struct{}
 
 type interjectReq struct {
 	job   *job
@@ -153,6 +196,8 @@ const (
 	timerMax
 	timerPause
 	timerClosing
+	timerResume
+	numTimers
 )
 
 type timerFired struct {
@@ -175,10 +220,15 @@ type call struct {
 	picker *fillers.Picker
 	playMu sync.Mutex // one Play at a time, and none while Clear runs
 
-	mu       sync.Mutex // guards marks and toolWait, shared with job goroutines
-	marks    map[string]markInfo
-	toolWait bool
-	speaking atomic.Bool
+	mu           sync.Mutex // guards marks, toolWait, backoffUntil and sayEnd, shared with job goroutines
+	marks        map[string]markInfo
+	markSeq      int
+	toolWait     bool
+	backoffUntil time.Time // no agent audio starts before this, after a barge-in
+	sayEnd       time.Time // when Say audio sent so far should finish playing
+	speaking     atomic.Bool
+	lastSpeech   atomic.Int64 // unix nanoseconds of the last frame the caller was speaking, 0 when never
+	saying       atomic.Int32 // Say lines in progress
 
 	// Everything below belongs to the loop goroutine.
 	det      vad.Detector
@@ -208,14 +258,31 @@ type call struct {
 	activity    bool
 	silenceBase time.Time
 	idleCount   int
-	timerGen    [5]int
-	timers      [5]turn.Timer
+	timerGen    [numTimers]int
+	timers      [numTimers]turn.Timer
+
+	epBase    time.Duration // stream offset the endpointer started counting from
+	inVoice   bool          // the last frame was voice (with the endpointer's hysteresis)
+	lastVoice time.Duration // stream offset where the last voice frame ended
+	lastHeard string        // the last agent sentence the caller heard
+
+	resume     *resumeState
+	says       []*job
+	sayWait    map[string]*job // Say marks not yet heard
+	droppedSay map[string]bool // Say marks dropped before their job finished
 
 	ending   EndReason
 	closing  *job
+	released bool
 	finished bool
 	reason   EndReason
 	err      error
+}
+
+// resumeState is a barge-in waiting to see whether a caller turn follows.
+type resumeState struct {
+	text string // the cut sentence
+	due  bool   // ResumeAfter has passed
 }
 
 func (c *call) since(t time.Time) time.Duration { return t.Sub(c.start) }
@@ -261,7 +328,10 @@ func (c *call) run(ctx context.Context) (EndReason, error) {
 	if c.cfg.Prefill {
 		c.prefill()
 	}
-	if c.cfg.FirstMessage != "" {
+	switch {
+	case c.cfg.FirstMessageFromModel:
+		c.startOpening()
+	case c.cfg.FirstMessage != "":
 		c.job = c.startLine(c.cfg.FirstMessage, EntryFirst, c.cfg.FirstMessageInterruptible)
 	}
 	inbound, played, done := c.line.Inbound(), c.line.Played(), c.line.Done()
@@ -297,6 +367,13 @@ func (c *call) run(ctx context.Context) (EndReason, error) {
 	c.wg.Wait()
 	c.drainPlayed()
 	c.dropMarks()
+	for _, j := range c.says {
+		c.answerSay(j, ErrCallEnded)
+	}
+	for m, j := range c.sayWait {
+		delete(c.sayWait, m)
+		c.answerSay(j, ErrCallEnded)
+	}
 	c.det.Close()
 	c.observe(CallEnded{At: c.since(c.clock.Now()), Reason: c.reason, Err: c.err})
 	return c.reason, c.err
@@ -368,8 +445,16 @@ func (c *call) onFrame(f []int16) {
 	}
 	c.rec = append(c.rec, f...)
 	ev := c.ep.Push(prob)
+	if ev.Kind != vad.None {
+		ev.At += c.epBase
+		ev.SpeechEnd += c.epBase
+	}
 	c.pos += vad.FrameDuration
+	c.trackVoice(prob)
 	c.speaking.Store(c.ep.Speaking())
+	if c.ep.Speaking() {
+		c.lastSpeech.Store(c.clock.Now().UnixNano())
+	}
 	switch ev.Kind {
 	case vad.SpeechStart:
 		c.onSpeechStart(ev.At)
@@ -378,8 +463,118 @@ func (c *call) onFrame(f []int16) {
 	}
 	if u := c.utt; u != nil && !u.pausing {
 		c.maybeCheck(u)
+		c.maybeAskEndOfTurn(u)
 	}
 	c.trimRec()
+}
+
+// trackVoice follows voice frame by frame with the endpointer's thresholds,
+// to time pauses for EndOfTurnCheck.
+func (c *call) trackVoice(prob float32) {
+	e := c.cfg.Endpointer
+	neg := e.NegThreshold
+	if neg == 0 {
+		neg = e.Threshold - 0.15
+	}
+	switch p := float64(prob); {
+	case p >= e.Threshold:
+		c.inVoice = true
+	case p < neg:
+		c.inVoice = false
+	}
+	if c.inVoice {
+		c.lastVoice = c.pos
+	}
+}
+
+// maybeAskEndOfTurn asks EndOfTurnCheck about a caller's pause into quiet,
+// once per pause.
+func (c *call) maybeAskEndOfTurn(u *utterance) {
+	hook := c.cfg.EndOfTurnCheck
+	if hook == nil || u.mode != uttQuiet || u.bargedIn || c.agentActive() || c.ending != "" {
+		return
+	}
+	at := c.lastVoice
+	if at <= u.start || u.checkedVoice == at || c.pos-at < c.cfg.EndOfTurnCheckPause {
+		return
+	}
+	u.checkedVoice, u.checkPending = at, true
+	pcm := c.audioBetween(u.start-preroll, c.pos)
+	check := TurnCheck{Audio: pcm, LastAgentLine: c.lastHeard, Pause: c.pos - at}
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		tr, err := c.cfg.STT.Transcribe(c.ctx, pcm, c.cfg.Language)
+		if err != nil {
+			c.send(checkDone{utt: u, at: at, failed: true})
+			return
+		}
+		check.Transcript = strings.TrimSpace(tr.Text)
+		d := hook(c.ctx, check)
+		c.send(checkDone{utt: u, at: at, text: check.Transcript, conf: tr.Confidence, decision: d})
+	}()
+}
+
+// onCheck acts on EndOfTurnCheck's answer, unless the caller spoke again.
+func (c *call) onCheck(d checkDone) {
+	u := d.utt
+	if c.utt != u || c.ending != "" {
+		return
+	}
+	if u.checkedVoice == d.at {
+		u.checkPending = false
+	}
+	if c.lastVoice != d.at {
+		return // the caller spoke again: the answer is stale
+	}
+	if u.pausing {
+		// The silence rule fired while the check was out; it decides now.
+		if !u.awaitCheck {
+			return
+		}
+		u.awaitCheck = false
+		if !d.failed && d.decision == TurnKeepListening {
+			return // pausing goes on until EndOfTurnWait or new speech
+		}
+		u.pausing = false
+		c.disarm(timerPause)
+		c.endChecked(u, d)
+		return
+	}
+	if d.failed {
+		return // the silence rule ends the turn as usual
+	}
+	switch d.decision {
+	case TurnEndNow:
+		// The endpointer still counts this speech; start it afresh so the
+		// caller's next words begin a new utterance.
+		c.ep = vad.NewEndpointer(c.cfg.Endpointer)
+		c.epBase = c.pos
+		c.speaking.Store(false)
+		u.end, u.endAt = c.pos, c.clock.Now()
+		c.endChecked(u, d)
+	case TurnKeepListening:
+		u.keep, u.keepAt = true, d.at
+	}
+}
+
+// endChecked ends a caller turn the check settled, using the check's
+// transcript when it has one.
+func (c *call) endChecked(u *utterance, d checkDone) {
+	if c.agentActive() || d.failed || d.text == "" {
+		c.finishUtterance(u) // let the usual path decide
+		return
+	}
+	c.utt = nil
+	c.det.Reset()
+	ct := CallerTurn{Text: d.text, Start: c.since(u.startAt), End: c.since(u.endAt)}
+	if c.ignoredText(d.text, d.conf) {
+		ct.Ignored = true
+		c.observe(ct)
+		return
+	}
+	c.observe(ct)
+	c.startTurn(pendingTurn{text: d.text, utt: u, reported: true})
 }
 
 func (c *call) trimRec() {
@@ -408,6 +603,7 @@ func (c *call) onSpeechStart(at time.Duration) {
 	if u := c.utt; u != nil {
 		if u.pausing { // the caller went on after a pause the hook called unfinished
 			u.pausing = false
+			u.awaitCheck = false
 			c.disarm(timerPause)
 		}
 		return
@@ -418,7 +614,9 @@ func (c *call) onSpeechStart(at time.Duration) {
 	}
 	c.utt = u
 	c.activity = true
-	c.idleCount = 0
+	if !c.cfg.Idle.KeepCount {
+		c.idleCount = 0
+	}
 }
 
 func (c *call) onTurnEnd(ev vad.Event) {
@@ -427,8 +625,12 @@ func (c *call) onTurnEnd(ev vad.Event) {
 		return
 	}
 	u.end, u.endAt = ev.At, c.clockAt(ev.At)
-	if c.cfg.EndOfTurn != nil && !u.bargedIn && u.mode == uttQuiet && !c.agentActive() && c.ending == "" {
-		if !c.cfg.EndOfTurn(c.audioBetween(u.start-preroll, ev.At)) {
+	if !u.bargedIn && u.mode == uttQuiet && !c.agentActive() && c.ending == "" {
+		keep := u.keep && u.keepAt == c.lastVoice
+		// A check still out for this pause gets until EndOfTurnWait to answer.
+		inFlight := c.cfg.EndOfTurnCheck != nil && u.checkPending && u.checkedVoice == c.lastVoice
+		if keep || inFlight || c.cfg.EndOfTurn != nil && !c.cfg.EndOfTurn(c.audioBetween(u.start-preroll, ev.At)) {
+			u.awaitCheck = inFlight && !keep
 			u.pausing = true
 			c.arm(timerPause, c.cfg.EndOfTurnWait-(ev.At-ev.SpeechEnd))
 			u.pauseGen = c.timerGen[timerPause]
@@ -440,6 +642,7 @@ func (c *call) onTurnEnd(ev vad.Event) {
 
 func (c *call) finishUtterance(u *utterance) {
 	c.utt = nil
+	c.det.Reset() // the next caller turn starts with fresh detector state
 	pcm := c.audioBetween(u.start-preroll, u.end)
 	switch {
 	case c.ending != "":
@@ -460,6 +663,10 @@ func (c *call) maybeCheck(u *utterance) {
 	if c.pos-u.start < b.MinVoice || c.pos-u.lastCheck < b.MinVoice && u.lastCheck != u.start {
 		return
 	}
+	if b.MinWords == 0 { // voice alone interrupts
+		c.bargeIn(u, "")
+		return
+	}
 	u.checking = true
 	u.lastCheck = c.pos
 	c.transcribe(u, c.audioBetween(u.start-preroll, c.pos), false)
@@ -473,7 +680,7 @@ func (c *call) transcribe(u *utterance, pcm []int16, final bool) {
 	go func() {
 		defer c.wg.Done()
 		tr, err := c.cfg.STT.Transcribe(c.ctx, pcm, c.cfg.Language)
-		c.send(sttDone{utt: u, final: final, text: strings.TrimSpace(tr.Text), err: err})
+		c.send(sttDone{utt: u, final: final, text: strings.TrimSpace(tr.Text), conf: tr.Confidence, err: err})
 	}()
 }
 
@@ -492,10 +699,10 @@ func (c *call) inToolWait() bool {
 }
 
 // agentActive: the agent is talking, about to, or working on an answer.
-func (c *call) agentActive() bool { return c.job != nil || c.outstanding() > 0 }
+func (c *call) agentActive() bool { return c.job != nil || c.outstanding() > 0 || len(c.says) > 0 }
 
 func (c *call) interruptibleNow() bool {
-	if c.inToolWait() {
+	if c.inToolWait() || len(c.says) > 0 {
 		return false
 	}
 	if c.job != nil {
@@ -520,9 +727,38 @@ func (c *call) bargeIn(u *utterance, text string) {
 	if err == nil {
 		c.drainPlayed() // reported before Clear returned: heard
 	}
-	c.dropMarks()
+	dropped := c.dropMarks()
 	u.bargedIn = true
+	if b := c.cfg.BargeIn.Backoff; b > 0 {
+		c.mu.Lock()
+		c.backoffUntil = cleared.Add(b)
+		c.mu.Unlock()
+	}
+	if c.cfg.BargeIn.ResumeAfter > 0 {
+		c.resume = &resumeState{text: cutSentence(dropped)}
+		c.arm(timerResume, c.cfg.BargeIn.ResumeAfter)
+	}
 	c.observe(BargedIn{At: c.since(u.startAt), Latency: cleared.Sub(u.startAt), Text: text})
+}
+
+// cutSentence is the first sentence of the agent's own words that a clear
+// kept the caller from hearing.
+func cutSentence(dropped []markInfo) string {
+	var first *markInfo
+	for i, d := range dropped {
+		switch d.kind {
+		case EntryReply, EntryFirst, EntryResume:
+		default:
+			continue
+		}
+		if first == nil || d.seq < first.seq {
+			first = &dropped[i]
+		}
+	}
+	if first == nil {
+		return ""
+	}
+	return first.s.Text
 }
 
 func (c *call) drainPlayed() {
@@ -536,16 +772,27 @@ func (c *call) drainPlayed() {
 	}
 }
 
-// dropMarks forgets marks that will never be reported and records their
-// sentences as not heard.
-func (c *call) dropMarks() {
+// dropMarks forgets marks that will never be reported, records their
+// sentences as not heard and returns them.
+func (c *call) dropMarks() []markInfo {
 	c.mu.Lock()
 	dropped := c.marks
 	c.marks = map[string]markInfo{}
 	c.mu.Unlock()
-	for _, info := range dropped {
+	var out []markInfo
+	for m, info := range dropped {
 		c.observe(c.entry(info, false))
+		out = append(out, info)
+		if info.kind == EntrySay {
+			if j := c.sayWait[m]; j != nil {
+				delete(c.sayWait, m)
+				c.answerSay(j, ErrNotHeard)
+			} else {
+				c.droppedSay[m] = true
+			}
+		}
 	}
+	return out
 }
 
 func (c *call) entry(info markInfo, heard bool) BotEntry {
@@ -560,7 +807,14 @@ func (c *call) onPlayed(m string) {
 	delete(c.marks, m)
 	c.mu.Unlock()
 	if ok {
+		c.lastHeard = info.s.Text
 		c.observe(c.entry(info, true))
+	}
+	if j := c.sayWait[m]; j != nil {
+		delete(c.sayWait, m)
+		if j.sayPending--; j.sayPending == 0 {
+			c.answerSay(j, j.sayErr)
+		}
 	}
 }
 
@@ -581,15 +835,73 @@ func (c *call) newJob(kind EntryKind, isTurn, interruptible bool) *job {
 	return j
 }
 
+// waitBackoff blocks until the barge-in backoff has passed, or ctx ends.
+func (c *call) waitBackoff(ctx context.Context) error {
+	c.mu.Lock()
+	until := c.backoffUntil
+	c.mu.Unlock()
+	wait := until.Sub(c.clock.Now())
+	if wait <= 0 {
+		return nil
+	}
+	ready := make(chan struct{})
+	t := c.clock.AfterFunc(wait, func() { close(ready) })
+	select {
+	case <-ready:
+		return nil
+	case <-ctx.Done():
+		t.Stop()
+		return ctx.Err()
+	}
+}
+
+// otherAudio is how long Say audio still has to play, for a turn's wait
+// fillers.
+func (c *call) otherAudio() time.Duration {
+	c.mu.Lock()
+	end := c.sayEnd
+	c.mu.Unlock()
+	if d := end.Sub(c.clock.Now()); d > 0 {
+		return d
+	}
+	if c.saying.Load() > 0 {
+		return 250 * time.Millisecond // still being made
+	}
+	return 0
+}
+
+func (c *call) lastCallerSpeech() time.Time {
+	n := c.lastSpeech.Load()
+	if n == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, n).In(c.start.Location())
+}
+
 // player sends a job's 24 kHz audio to the line at the line's rate, one
 // mark per sentence, and registers each mark just before it is queued.
 func (c *call) player(j *job) func(ctx context.Context, pcm []int16, mark string) error {
 	rs := newStreamResampler(tts.SampleRate, c.rate)
+	var first time.Time // when the current sentence's first audio really went out
 	return func(ctx context.Context, pcm []int16, mark string) error {
+		if len(pcm) > 0 {
+			if err := c.waitBackoff(ctx); err != nil {
+				return err
+			}
+		}
 		c.playMu.Lock()
 		defer c.playMu.Unlock()
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		now := c.clock.Now()
+		if len(pcm) > 0 && first.IsZero() {
+			first = now
+		}
+		if len(pcm) > 0 && j.kind == EntrySay {
+			c.mu.Lock()
+			c.sayEnd = later(c.sayEnd, now).Add(time.Duration(len(pcm)) * time.Second / tts.SampleRate)
+			c.mu.Unlock()
 		}
 		out := rs.push(pcm)
 		if mark != "" {
@@ -598,12 +910,20 @@ func (c *call) player(j *job) func(ctx context.Context, pcm []int16, mark string
 			s := j.notes[mark]
 			delete(j.notes, mark)
 			j.mu.Unlock()
+			if first.After(s.Sent) {
+				s.Sent = first // it waited out a backoff
+			}
+			first = time.Time{}
 			kind := j.kind
 			if j.isTurn {
 				kind = s.Kind
+				if j.opening && kind == EntryReply {
+					kind = EntryFirst
+				}
 			}
 			c.mu.Lock()
-			c.marks[mark] = markInfo{s: s, kind: kind}
+			c.markSeq++
+			c.marks[mark] = markInfo{s: s, kind: kind, seq: c.markSeq}
 			c.mu.Unlock()
 		}
 		if len(out) == 0 && mark == "" {
@@ -619,9 +939,17 @@ func (c *call) player(j *job) func(ctx context.Context, pcm []int16, mark string
 	}
 }
 
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
 // startLine plays a fixed line from the line cache, one mark per sentence.
 func (c *call) startLine(text string, kind EntryKind, interruptible bool) *job {
 	j := c.newJob(kind, false, interruptible)
+	j.text = text
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
@@ -684,18 +1012,51 @@ func (c *call) startTurn(t pendingTurn) {
 		c.queued = nil
 	}
 	c.commitHistory()
+	if t.text != "" {
+		c.resume = nil // the caller said something after the barge-in
+	}
 	j := c.newJob(EntryReply, true, true)
 	j.utt = t.utt
 	c.job = j
+	in := c.turnInput(j)
+	in.Utterance, in.Text = t.audio, t.text
+	c.runTurn(j, c.turnDeps(j, t, in), in)
+}
+
+// startOpening has the model write the greeting (FirstMessageFromModel).
+func (c *call) startOpening() {
+	j := c.newJob(EntryFirst, true, c.cfg.FirstMessageInterruptible)
+	j.opening = true
+	c.job = j
+	in := c.turnInput(j)
+	in.Opening, in.Text = true, c.cfg.FirstMessagePrompt
+	c.runTurn(j, c.turnDeps(j, pendingTurn{reported: true}, in), in)
+}
+
+func (c *call) turnInput(j *job) turn.Input {
 	cfg := c.cfg
-	in := turn.Input{
-		Utterance: t.audio, Text: t.text, Lang: cfg.Language, VoiceLang: cfg.VoiceLanguage,
+	return turn.Input{
+		Lang: cfg.Language, VoiceLang: cfg.VoiceLanguage,
 		System: cfg.SystemPrompt, History: append([]llm.Message(nil), c.history...), Tools: cfg.ToolSpecs,
 		EndOfTurn: c.clock.Now(), Temperature: cfg.Temperature, MaxTokens: cfg.MaxTokens,
 		MaxToolRounds: cfg.MaxToolRounds, ToolTimeout: cfg.ToolTimeout, ToolLines: cfg.ToolLines,
 		Filler: cfg.Filler, Fallback: cfg.Fallback, ID: j.name,
 	}
+}
+
+func (c *call) runTurn(j *job, deps turn.Deps, in turn.Input) {
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		res, err := turn.Run(j.ctx, deps, in)
+		c.send(jobDone{job: j, res: &res, err: err})
+	}()
+}
+
+func (c *call) turnDeps(j *job, t pendingTurn, in turn.Input) turn.Deps {
+	cfg := c.cfg
 	utt := t.utt
+	ignored := false
 	deps := turn.Deps{
 		STT: cfg.STT, Model: cfg.Model, Voice: cfg.Voice, Lines: cfg.Lines, Tools: cfg.Tools,
 		Play: c.player(j), Clock: c.clock, WaitFillers: c.picker,
@@ -703,7 +1064,7 @@ func (c *call) startTurn(t pendingTurn) {
 			if t.reported {
 				return
 			}
-			ct := CallerTurn{Text: text, Ignored: text == ""}
+			ct := CallerTurn{Text: text, Ignored: text == "" || ignored}
 			if utt != nil {
 				ct.Start, ct.End = c.since(utt.startAt), c.since(utt.endAt)
 			} else {
@@ -736,14 +1097,21 @@ func (c *call) startTurn(t pendingTurn) {
 			}
 			return nil
 		},
-		CallerSpeaking: c.speaking.Load,
+		CallerSpeaking:   c.speaking.Load,
+		LastCallerSpeech: c.lastCallerSpeech,
+		LineDuration:     cfg.Lines.Duration,
+		OtherAudio:       c.otherAudio,
 	}
-	c.wg.Add(1)
-	go func() {
-		defer c.wg.Done()
-		res, err := turn.Run(j.ctx, deps, in)
-		c.send(jobDone{job: j, res: &res, err: err})
-	}()
+	// Words into quiet are checked against IgnoreTexts and MinConfidence:
+	// a caller turn into silence, or what follows a barge-in (the agent has
+	// stopped by then).
+	if u := utt; t.text == "" && u != nil && (u.mode == uttQuiet || u.bargedIn) {
+		deps.Ignore = func(tr stt.Transcript) bool {
+			ignored = c.ignoredText(tr.Text, tr.Confidence)
+			return ignored
+		}
+	}
+	return deps
 }
 
 // commitHistory adds what the caller heard of finished turns to history.
@@ -764,6 +1132,12 @@ func (c *call) onEvent(e any) {
 		c.onJobDone(e)
 	case sttDone:
 		c.onTranscript(e)
+	case checkDone:
+		c.onCheck(e)
+	case *sayReq:
+		c.startSay(e)
+	case releaseReq:
+		c.release()
 	case *interjectReq:
 		if e.job == c.job {
 			c.ijReq = e
@@ -797,17 +1171,23 @@ func (c *call) onJobDone(d jobDone) {
 	switch {
 	case j.isTurn:
 		r := *d.res
+		if r.Transcript != "" && !r.Ignored {
+			c.resume = nil // a caller turn followed the barge-in
+		}
 		c.pendingHist = append(c.pendingHist, r)
 		tt := TurnTimings{At: c.since(c.clock.Now()), Timing: r.Timing, Fallback: r.Fallback, Cancelled: r.Cancelled}
 		if d.err != nil && !r.Cancelled {
 			tt.Err = d.err
 		}
 		c.observe(tt)
-	case j.kind == EntryFirst:
+	case j.kind == EntryFirst, j.kind == EntryResume, j.kind == EntrySay:
 		content := strings.Join(texts(d.sents), " ")
 		if content != "" {
-			c.pendingHist = append(c.pendingHist, turn.Result{Cancelled: j.cut || len(d.sents) < len(turn.SplitSentences(c.cfg.FirstMessage)),
-				Messages: []llm.Message{{Role: "assistant", Content: c.cfg.FirstMessage}}, Sentences: d.sents})
+			c.pendingHist = append(c.pendingHist, turn.Result{Cancelled: j.cut || len(d.sents) < len(turn.SplitSentences(j.text)),
+				Messages: []llm.Message{{Role: "assistant", Content: j.text}}, Sentences: d.sents})
+		}
+		if j.kind == EntrySay {
+			c.sayFinished(j, d.sents)
 		}
 	case j == c.closing:
 		c.arm(timerClosing, j.audio+2*time.Second) // in case the line never reports the marks
@@ -840,6 +1220,8 @@ func (c *call) onTranscript(d sttDone) {
 	ct := CallerTurn{Text: d.text, Start: c.since(u.startAt), End: c.since(u.endAt)}
 	switch {
 	case c.ending != "", d.err != nil, !c.meaningful(d.text):
+		ct.Ignored = true
+	case !c.agentActive() && c.ijReq == nil && c.ignoredText(d.text, d.conf):
 		ct.Ignored = true
 	case c.inToolWait() || c.ijReq != nil:
 		ct.DuringTool = true
@@ -884,6 +1266,10 @@ func (c *call) onTimer(k timerKind) {
 	case timerClosing:
 		c.hangup()
 		c.finish(c.ending, nil)
+	case timerResume:
+		if c.resume != nil {
+			c.resume.due = true
+		}
 	}
 }
 
@@ -896,8 +1282,14 @@ func (c *call) end(reason EndReason, msg string) {
 	c.ending = reason
 	c.disarm(timerIdle)
 	c.disarm(timerSilence)
+	c.disarm(timerResume)
+	c.resume = nil
 	if c.agentActive() {
 		if j := c.job; j != nil {
+			j.cut = true
+			j.cancel()
+		}
+		for _, j := range c.says {
 			j.cut = true
 			j.cancel()
 		}
@@ -929,12 +1321,23 @@ func (c *call) after() {
 		c.toolWait = false
 		c.mu.Unlock()
 	}
-	idleAgent := c.job == nil && c.outstanding() == 0
+	idleAgent := c.job == nil && c.outstanding() == 0 && len(c.says) == 0
 	if c.ending == "" && idleAgent && len(c.queued) > 0 && c.utt == nil && c.sttPending == 0 && c.next == nil {
 		q := strings.Join(c.queued, " ")
 		c.queued = nil
 		c.startTurn(pendingTurn{text: q, reported: true})
 		idleAgent = false
+	}
+	if r := c.resume; r != nil && r.due && c.ending == "" && idleAgent && c.utt == nil && c.sttPending == 0 && c.next == nil {
+		c.resume = nil
+		text := c.cfg.BargeIn.ResumeLine
+		if text == "" {
+			text = r.text
+		}
+		if text != "" {
+			c.job = c.startLine(text, EntryResume, true)
+			idleAgent = false
+		}
 	}
 	if c.ending != "" && c.closing != nil && c.job == nil && c.outstanding() == 0 {
 		c.hangup()
@@ -1017,8 +1420,76 @@ func (c *call) meaningful(text string) bool {
 	return len(ws) > 0 && !c.ackOnly(ws)
 }
 
-// qualifies: enough words, not all backchannels, to cut the agent off.
+// qualifies: an interruption phrase, or enough words that are neither all
+// backchannels nor an echo of the agent, to cut the agent off.
 func (c *call) qualifies(text string) bool {
 	ws := words(text)
-	return len(ws) >= c.cfg.BargeIn.MinWords && !c.ackOnly(ws)
+	if c.hasInterruptPhrase(ws) {
+		return true
+	}
+	return len(ws) >= c.cfg.BargeIn.MinWords && !c.ackOnly(ws) && !c.echo(ws)
+}
+
+func (c *call) hasInterruptPhrase(ws []string) bool {
+	for _, p := range c.cfg.BargeIn.InterruptPhrases {
+		pw := words(p)
+		if len(pw) == 0 {
+			continue
+		}
+		for i := 0; i+len(pw) <= len(ws); i++ {
+			if equalWords(ws[i:i+len(pw)], pw) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// echo reports whether more than EchoThreshold of the words appear in the
+// sentence the agent is saying (the oldest not yet heard) or last said.
+func (c *call) echo(ws []string) bool {
+	th := c.cfg.BargeIn.EchoThreshold
+	if th <= 0 || len(ws) == 0 {
+		return false
+	}
+	agent := map[string]bool{}
+	for _, w := range words(c.lastHeard) {
+		agent[w] = true
+	}
+	c.mu.Lock()
+	var cur *markInfo
+	for _, info := range c.marks {
+		if cur == nil || info.seq < cur.seq {
+			i := info
+			cur = &i
+		}
+	}
+	c.mu.Unlock()
+	if cur != nil {
+		for _, w := range words(cur.s.Text) {
+			agent[w] = true
+		}
+	}
+	n := 0
+	for _, w := range ws {
+		if agent[w] {
+			n++
+		}
+	}
+	return float64(n)/float64(len(ws)) > th
+}
+
+// ignoredText reports whether words said into quiet get no reply:
+// IgnoreTexts, or a confidence under MinConfidence.
+func (c *call) ignoredText(text string, conf *float64) bool {
+	if conf != nil && c.cfg.MinConfidence > 0 && *conf < c.cfg.MinConfidence {
+		return true
+	}
+	norm := strings.Join(words(text), " ")
+	for _, t := range c.cfg.IgnoreTexts {
+		if strings.Join(words(t), " ") == norm {
+			return true
+		}
+	}
+	return false
 }

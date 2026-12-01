@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/teslashibe/voice-go/llm"
+	"github.com/teslashibe/voice-go/stt"
 	"github.com/teslashibe/voice-go/tts"
 )
 
@@ -41,29 +42,39 @@ func Run(ctx context.Context, d Deps, in Input) (Result, error) {
 		r.start = r.clock.Now()
 	}
 
-	text := in.Text
-	if text == "" {
-		tr, err := d.STT.Transcribe(ctx, in.Utterance, in.Lang)
-		if err != nil {
-			return r.res, err
-		}
-		text = tr.Text
-	}
-	r.res.Transcript = strings.TrimSpace(text)
-	r.res.Timing.Transcribed = r.since()
-	if d.OnTranscript != nil {
-		d.OnTranscript(r.res.Transcript)
-	}
-	if r.res.Transcript == "" {
-		return r.res, ctx.Err() // nothing was said: no model call
-	}
-
-	user := llm.Message{Role: "user", Content: r.res.Transcript}
 	msgs := make([]llm.Message, 0, len(in.History)+4)
 	msgs = append(msgs, llm.Message{Role: "system", Content: in.System})
 	msgs = append(msgs, in.History...)
-	msgs = append(msgs, user)
-	r.res.Messages = append(r.res.Messages, user)
+	if in.Opening {
+		if t := strings.TrimSpace(in.Text); t != "" {
+			msgs = append(msgs, llm.Message{Role: "user", Content: t})
+		}
+		in.Tools = nil
+		r.in.Tools = nil
+	} else {
+		tr := stt.Transcript{Text: in.Text}
+		if in.Text == "" {
+			var err error
+			tr, err = d.STT.Transcribe(ctx, in.Utterance, in.Lang)
+			if err != nil {
+				return r.res, err
+			}
+		}
+		r.res.Transcript = strings.TrimSpace(tr.Text)
+		r.res.Timing.Transcribed = r.since()
+		if r.res.Transcript != "" && d.Ignore != nil && d.Ignore(tr) {
+			r.res.Ignored = true
+		}
+		if d.OnTranscript != nil {
+			d.OnTranscript(r.res.Transcript)
+		}
+		if r.res.Transcript == "" || r.res.Ignored {
+			return r.res, ctx.Err() // nothing was said: no model call
+		}
+		user := llm.Message{Role: "user", Content: r.res.Transcript}
+		msgs = append(msgs, user)
+		r.res.Messages = append(r.res.Messages, user)
+	}
 
 	voiceLang := in.VoiceLang
 	if voiceLang == "" {
@@ -121,7 +132,7 @@ func Run(ctx context.Context, d Deps, in Input) (Result, error) {
 			r.res.Messages = append(r.res.Messages, assistant)
 			kept[round] = true
 			r.res.ToolCalls = append(r.res.ToolCalls, calls...)
-			for _, tm := range r.runTools(calls) {
+			for _, tm := range r.runTools(calls, msgs) {
 				msgs = append(msgs, tm)
 				r.res.Messages = append(r.res.Messages, tm)
 			}
@@ -232,12 +243,16 @@ func (r *run) round(req llm.Request, msgIdx, round int) (said string, calls []ll
 					r.say(rest, KindReply, msgIdx, round, "")
 				}
 				r.say(lines.Start, KindToolLine, -1, -1, name)
-			case lines.Start == "" && r.in.Filler != "" && !fillerSaid:
+			case lines.Start == "" && !fillerSaid && (lines.Filler != "" || r.in.Filler != ""):
 				fillerSaid = true
 				if rest := stripThink(sp.flush()); rest != "" {
 					r.say(rest, KindReply, msgIdx, round, "")
 				}
-				r.say(r.in.Filler, KindFiller, -1, -1, name)
+				filler := lines.Filler
+				if filler == "" {
+					filler = r.in.Filler
+				}
+				r.say(filler, KindFiller, -1, -1, name)
 			}
 		}
 		if ev.Text != "" {
