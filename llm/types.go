@@ -1,0 +1,72 @@
+// Package llm streams the agent's next message from an OpenAI-style chat
+// completions server, as served by vLLM, including tool calls.
+package llm
+
+import (
+	"context"
+	"encoding/json"
+)
+
+// Message is one entry of the conversation in OpenAI's chat format.
+type Message struct {
+	Role       string     `json:"role"` // system, user, assistant, tool
+	Content    string     `json:"content"`
+	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string     `json:"tool_call_id,omitempty"`
+	Name       string     `json:"name,omitempty"`
+}
+
+// ToolCall is a function call the model asked for.
+type ToolCall struct {
+	ID       string       `json:"id"`
+	Type     string       `json:"type"` // always "function"
+	Function FunctionCall `json:"function"`
+	// Extra is provider data that must go back with the call on the next
+	// turn: Gemini puts its thought_signature here (extra_content.google).
+	Extra json.RawMessage `json:"extra_content,omitempty"`
+}
+
+// FunctionCall is the name and JSON arguments of a tool call.
+type FunctionCall struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+// Tool describes a function the model may call.
+type Tool struct {
+	Type     string       `json:"type"` // "function"
+	Function ToolFunction `json:"function"`
+}
+
+// ToolFunction is a tool's name, description and JSON Schema parameters.
+type ToolFunction struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Parameters  json.RawMessage `json:"parameters,omitempty"`
+}
+
+// Request is one model call.
+type Request struct {
+	Messages  []Message
+	Tools     []Tool
+	MaxTokens int
+	// Temperature is sent when set; nil leaves the server's default.
+	Temperature *float64
+}
+
+// Event is one piece of a streamed answer. Exactly one field is set.
+type Event struct {
+	Text      string     // a text delta
+	ToolCalls []ToolCall // all tool calls, sent once when the stream finishes
+	// ToolStart is a tool's name, sent as soon as the stream names it, so the
+	// turn can speak that tool's start message before the call is complete
+	ToolStart string
+	Err       error
+}
+
+// Model streams the next assistant message.
+type Model interface {
+	// Stream returns a channel that yields text deltas as they arrive, then
+	// the tool calls if any, and closes when the answer is complete.
+	Stream(ctx context.Context, req Request) (<-chan Event, error)
+}

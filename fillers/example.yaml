@@ -1,0 +1,18 @@
+# Wait fillers: what the agent says while a tool call takes a while.
+# Timing starts when the tool request is sent.
+lines:
+  - One moment while I pull that up.
+  - Okay, still checking on that for you.
+  - Thanks for waiting, this is taking a little longer than usual.
+order: shuffled   # or in_order
+first: 2.5s       # first filler after this much waiting
+every: 4s         # then one more every this long
+max: 3            # at most this many per tool wait
+per_tool:
+  check_availability:
+    lines:
+      - Let me look at the calendar.
+      - Still looking at the calendar.
+    first: 1.5s
+  end_call:
+    off: true

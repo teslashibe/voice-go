@@ -1,0 +1,105 @@
+package session
+
+import (
+	"time"
+
+	"github.com/teslashibe/voice-go/llm"
+	"github.com/teslashibe/voice-go/turn"
+)
+
+// EndReason says why a call ended.
+type EndReason string
+
+const (
+	EndLineClosed     EndReason = "line_closed"     // the line went away or the caller's audio ended
+	EndSilenceTimeout EndReason = "silence_timeout" // nobody spoke for SilenceTimeout
+	EndMaxDuration    EndReason = "max_duration"    // the call reached MaxDuration
+	EndCancelled      EndReason = "cancelled"       // Run's context ended
+	EndError          EndReason = "error"           // the session could not go on
+)
+
+// EntryKind says what a bot entry is.
+type EntryKind = turn.Kind
+
+const (
+	EntryReply                = turn.KindReply
+	EntryFiller               = turn.KindFiller
+	EntryToolLine             = turn.KindToolLine
+	EntryWaitFiller           = turn.KindWaitFiller
+	EntryFallback             = turn.KindFallback
+	EntryFirst      EntryKind = "first"
+	EntryIdle       EntryKind = "idle"
+	EntryClosing    EntryKind = "closing"
+)
+
+// Event is something that happened on a call. Times are from call start.
+// It is one of CallerTurn, BotEntry, ToolCall, ToolResult, TurnTimings,
+// BargedIn or CallEnded.
+type Event interface{ event() }
+
+// CallerTurn is something the caller said.
+type CallerTurn struct {
+	Text       string
+	Start, End time.Duration
+	// Ignored is set for speech that did not become a turn: a backchannel
+	// while the agent talked, or nothing intelligible.
+	Ignored bool
+	// DuringTool is set for words said while a tool ran; they join the
+	// model's next round.
+	DuringTool bool
+}
+
+// BotEntry is one sentence the agent sent to the line.
+type BotEntry struct {
+	Text     string
+	Kind     EntryKind
+	Tool     string        // for tool lines and fillers
+	At       time.Duration // when its audio was sent
+	Duration time.Duration // length of its audio
+	// Heard is false when a barge-in or the end of the call cut it before
+	// the line reported it played.
+	Heard bool
+}
+
+// ToolCall is a tool request as it was sent.
+type ToolCall struct {
+	At   time.Duration
+	Call llm.ToolCall
+}
+
+// ToolResult is a tool's answer, paired with its call by Result.CallID.
+type ToolResult struct {
+	At     time.Duration
+	Result turn.ToolResult
+}
+
+// TurnTimings are one turn's stage timings.
+type TurnTimings struct {
+	At        time.Duration
+	Timing    turn.Timing
+	Fallback  turn.FallbackCause
+	Cancelled bool
+	Err       error
+}
+
+// BargedIn is the caller cutting the agent off.
+type BargedIn struct {
+	At      time.Duration // when the caller started speaking
+	Latency time.Duration // from the caller's speech start to the line being cleared
+	Text    string        // the words that qualified
+}
+
+// CallEnded is always the last event.
+type CallEnded struct {
+	At     time.Duration
+	Reason EndReason
+	Err    error
+}
+
+func (CallerTurn) event()  {}
+func (BotEntry) event()    {}
+func (ToolCall) event()    {}
+func (ToolResult) event()  {}
+func (TurnTimings) event() {}
+func (BargedIn) event()    {}
+func (CallEnded) event()   {}
