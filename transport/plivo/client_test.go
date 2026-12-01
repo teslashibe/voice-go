@@ -161,9 +161,13 @@ func TestClientRefusesBadCallUUIDWithoutSending(t *testing.T) {
 func TestClientErrorsCarryStatusAndMessageNotToken(t *testing.T) {
 	f := &fakePlivo{status: http.StatusNotFound, reply: `{"api_id":"x","error":"call not found"}`}
 	c := newTestClient(t, f)
-	err := c.Hangup(context.Background(), "call-uuid-1")
+	// A hang-up on a call Plivo no longer knows has already happened.
+	if err := c.Hangup(context.Background(), "call-uuid-1"); err != nil {
+		t.Fatalf("hangup of an ended call: %v", err)
+	}
+	err := c.StopStreams(context.Background(), "call-uuid-1")
 	var apiErr *APIError
-	if !errors.As(err, &apiErr) || apiErr.Status != 404 || apiErr.Message != "call not found" || apiErr.Op != "hangup" {
+	if !errors.As(err, &apiErr) || apiErr.Status != 404 || apiErr.Message != "call not found" || apiErr.Op != "stop streams" {
 		t.Fatalf("got %#v", err)
 	}
 	if !strings.Contains(err.Error(), "404") || !strings.Contains(err.Error(), "call not found") {

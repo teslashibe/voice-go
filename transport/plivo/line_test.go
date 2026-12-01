@@ -356,8 +356,8 @@ func TestPlaySendsPiecesThenCheckpoint(t *testing.T) {
 	off := 0
 	for i, n := range []int{800, 800, 400} {
 		m := ws[i].msg
-		if m["event"] != "playAudio" {
-			t.Fatalf("message %d: %v", i, m["event"])
+		if m["event"] != "playAudio" || m["streamId"] != "stream-0001" {
+			t.Fatalf("message %d: %v %v", i, m["event"], m["streamId"])
 		}
 		media := m["media"].(map[string]any)
 		if media["contentType"] != "audio/x-mulaw" || media["sampleRate"] != float64(8000) {
@@ -478,20 +478,35 @@ func TestClearSendsClearAudioAndDropsLateMark(t *testing.T) {
 	}
 }
 
-func TestClearDiscardsUnreadMarks(t *testing.T) {
+func TestClearKeepsMarksAlreadyHeard(t *testing.T) {
 	l, conn := startedLine(t, LineOptions{Ahead: 10 * time.Second})
-	if err := l.Play(ctxT(t), tone(160), "unread"); err != nil {
+	if err := l.Play(ctxT(t), tone(160), "heard"); err != nil {
 		t.Fatal(err)
 	}
 	conn.send(t, played(conn.events("checkpoint")[0]["name"].(string)))
 	waitFor(t, "mark in Played", func() bool { return len(l.Played()) == 1 })
+	if err := l.Play(ctxT(t), tone(160), "not-heard"); err != nil {
+		t.Fatal(err)
+	}
+	notHeard := conn.events("checkpoint")[1]["name"].(string)
 	if err := l.Clear(ctxT(t)); err != nil {
 		t.Fatal(err)
 	}
+	// Plivo confirmed "heard" before Clear: the caller heard it, so it stays.
+	select {
+	case m := <-l.Played():
+		if m != "heard" {
+			t.Fatalf("got %q", m)
+		}
+	default:
+		t.Fatal("a mark the caller heard was dropped by Clear")
+	}
+	// "not-heard" is confirmed only after Clear: never reported.
+	conn.send(t, played(notHeard))
 	select {
 	case m := <-l.Played():
 		t.Fatalf("mark %q reported after Clear", m)
-	default:
+	case <-time.After(200 * time.Millisecond):
 	}
 }
 

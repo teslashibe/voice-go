@@ -25,9 +25,10 @@ type Line interface {
 	// Played reports marks in the order the caller heard them.
 	Played() <-chan string
 
-	// Clear drops every queued chunk the caller hasn't heard yet. A mark
-	// queued before Clear is never reported after Clear returns, even if the
-	// far end acknowledges it late.
+	// Clear drops every queued chunk the caller hasn't heard yet. A mark the
+	// far end had not confirmed when Clear was called is never reported, even
+	// if it is acknowledged late. A mark already confirmed stays readable on
+	// Played, because the caller heard it.
 	Clear(ctx context.Context) error
 
 	// Hangup ends the call.

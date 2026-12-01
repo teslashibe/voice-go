@@ -90,8 +90,15 @@ func (c *Client) Transfer(ctx context.Context, callUUID string, req TransferRequ
 
 // Hangup ends a live call (DELETE /v1/Account/{auth_id}/Call/{call_uuid}/).
 // It refuses an empty call UUID: Plivo would hang up every call.
+// A call Plivo no longer knows (404) has already ended, so that counts as
+// success.
 func (c *Client) Hangup(ctx context.Context, callUUID string) error {
-	return c.do(ctx, "hangup", http.MethodDelete, callUUID, "", nil)
+	err := c.do(ctx, "hangup", http.MethodDelete, callUUID, "", nil)
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
+		return nil
+	}
+	return err
 }
 
 // StopStreams stops every audio stream on a call

@@ -274,7 +274,7 @@ func (l *Line) Play(ctx context.Context, pcm []int16, mark string) error {
 		l.mu.Unlock()
 		return ErrNotStarted
 	}
-	epoch, ectx := l.epoch, l.epochCtx
+	epoch, ectx, streamID := l.epoch, l.epochCtx, l.streamID
 	l.mu.Unlock()
 
 	// Wake from a pacing wait when ctx ends, Clear runs or the line ends.
@@ -291,7 +291,8 @@ func (l *Line) Play(ctx context.Context, pcm []int16, mark string) error {
 		n := min(pieceSamples, len(pcm)-off)
 		dur := time.Duration(n) * time.Second / SampleRate
 		msg, err := json.Marshal(playAudioMsg{
-			Event: "playAudio",
+			Event:    "playAudio",
+			StreamID: streamID,
 			Media: playMedia{
 				ContentType: "audio/x-mulaw",
 				SampleRate:  SampleRate,
@@ -375,9 +376,9 @@ func (l *Line) waitLocked(dur time.Duration) time.Duration {
 }
 
 // Clear tells Plivo to drop queued audio (clearAudio) and resets pacing.
-// Marks queued before Clear are forgotten: a late playedStream for one is
-// dropped, and marks still unread in Played are discarded, so nothing
-// queued before Clear is reported after it returns.
+// Marks Plivo had not confirmed yet are forgotten: a late playedStream for
+// one is dropped. Marks Plivo already confirmed stay readable on Played,
+// because the caller heard them.
 func (l *Line) Clear(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -392,13 +393,6 @@ func (l *Line) Clear(ctx context.Context) error {
 	l.epochCtx, l.epochCancel = context.WithCancel(l.lineCtx)
 	l.playStart, l.queued = time.Time{}, 0
 	l.pending = nil
-	for drained := false; !drained; {
-		select {
-		case <-l.played:
-		default:
-			drained = true
-		}
-	}
 	if !l.started {
 		return nil
 	}

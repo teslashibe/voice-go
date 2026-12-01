@@ -344,6 +344,27 @@ func TestBackchannelDoesNotInterrupt(t *testing.T) {
 	})
 }
 
+func TestLoneYesIntoSilenceIsAnAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, false, func(int, llm.Request) []llm.Event { return text("Great, you're booked.") })
+		r.run()
+		r.say(lvlOkay, 500*time.Millisecond)
+		r.hush(2 * time.Second)
+		r.waitFor("a turn for the lone answer", func() bool { return len(r.model.requests()) == 1 })
+		msgs := r.model.requests()[0].Messages
+		if last := msgs[len(msgs)-1]; last.Role != "user" || last.Content != "okay" {
+			t.Fatalf("messages %+v", msgs)
+		}
+		for _, c := range r.callerTurns() {
+			if c.Ignored {
+				t.Fatalf("a lone answer into silence was ignored: %+v", c)
+			}
+		}
+		r.line.CloseInbound()
+		r.end()
+	})
+}
+
 func toolReply(i int, req llm.Request) []llm.Event {
 	if i == 0 {
 		return []llm.Event{{ToolStart: "lookup"}, {ToolCalls: []llm.ToolCall{{ID: "c1", Type: "function",

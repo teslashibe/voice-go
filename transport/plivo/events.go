@@ -63,8 +63,9 @@ func (f *flexInt) UnmarshalJSON(b []byte) error {
 // Outbound messages.
 
 type playAudioMsg struct {
-	Event string    `json:"event"`
-	Media playMedia `json:"media"`
+	Event    string    `json:"event"`
+	StreamID string    `json:"streamId,omitempty"`
+	Media    playMedia `json:"media"`
 }
 
 type playMedia struct {
