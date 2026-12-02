@@ -55,3 +55,12 @@ Everything in v0.2.1 is additive except two changes to `Say`:
 
 - `Say` no longer waits forever for marks the line never reports. It gives up once the audio's length plus `session.DefaultSayMargin` (3 s) has passed, and counts the line as not heard. Use `SayWith` and `SayOptions{Timeout, HeardOnTimeout}` to change either.
 - The caller can't barge into a `Say` line until its last mark is reported (or the wait times out). In v0.2.0 barge-in was blocked only while the line's audio was being sent.
+
+## v0.2.1 to v0.2.2
+
+Everything in v0.2.2 is additive except these changes to `Say`, `Hold` and `Resume`:
+
+- A `Say` playing when `Hold` clears model audio is no longer cut. Its unheard sentences are said again after the clear and `Say` returns nil once they are heard, where v0.2.1 returned `ErrNotHeard`. The cut sentences are still reported as `BotEntry` events not heard, then again as they are said.
+- `Say` no longer waits forever for a voice that stops giving audio mid-line. After `session.DefaultSaySynthTimeout` (8 s) with no audio it gives up the rest of the line and returns `ErrSayStalled`. Set `SayOptions.SynthTimeout` to a negative duration to wait as before.
+- `Say` now returns `ErrSayTimeout`, `ErrSayCut` or `ErrSayStalled` where it returned `ErrNotHeard`. Each wraps `ErrNotHeard`, so `errors.Is(err, session.ErrNotHeard)` still works, but `err == session.ErrNotHeard` no longer matches.
+- `Hold` and `Resume` given a ctx that has already ended now always return `ErrHoldNotApplied` or `ErrResumeNotApplied` wrapped with ctx's error, and change nothing. In v0.2.1 such a request was sometimes applied anyway. `errors.Is(err, context.Canceled)` still matches, but `err == ctx.Err()` no longer does. Once the session has taken the request they wait for its answer even if ctx ends.

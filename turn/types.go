@@ -232,6 +232,10 @@ type Result struct {
 	Language     string
 	Confidence   *float64
 	NoSpeechProb *float64
+	// LanguageDetected is set when Language is what the transcriber
+	// detected, because Input.Lang named no language, as in
+	// stt.Transcript.LanguageDetected.
+	LanguageDetected bool
 }
 
 // EstimateSpeech guesses how long text takes to say, for lines whose audio

@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.2.2
+
+- `stt.Transcript.LanguageDetected`, `session.CallerTurn.LanguageDetected` and `turn.Result.LanguageDetected`: true only when the request named no language and the server returned one, so callers can tell a detected `Language` from one that echoes `Config.Language` or `Input.Lang`. `stt.OpenAI` sets it.
+- `SayOptions.SynthTimeout` and `DefaultSaySynthTimeout` (8 s): a `Say` line whose voice gives no audio for that long, before a sentence's first audio or between its pieces, is given up and `Say` returns the new `ErrSayStalled`. The voices in `tts` bound only the wait for an answer to start (`tts.Zonos3.HeaderTimeout`); a stream that stopped mid-line had no bound. Negative waits as long as the voice takes, as before.
+- `ErrSayTimeout` (the line didn't report the marks within `SayOptions.Timeout`) and `ErrSayCut` (the audio failed or stalled, or the call ended or was released while the line played) tell the two `Say` failures apart. Both wrap `ErrNotHeard`, and `ErrSayStalled` wraps `ErrSayCut`, so `errors.Is(err, ErrNotHeard)` still holds.
+- `Call.Hold` no longer cuts a `Say` line that is playing. When it clears model audio, the `Say` sentences the clear cut are said again from the first one the caller hadn't heard in full, and that `Say` returns once they are heard.
+- `ErrHoldNotApplied` and `ErrResumeNotApplied`: `Hold` and `Resume` return one, wrapped with `ctx.Err()`, when ctx ends before the session takes the request, and the call's hold state is then unchanged. A ctx that has already ended is always refused. Once the session has taken the request, `Hold` and `Resume` wait for it to be applied whatever ctx does.
+
 ## v0.2.1
 
 - `tools.Batch.OnResult` and `tools.Batch.Report`: a `BatchCaller` can hand over each call's answer as it arrives, and the turn counts that call as answered then (its Delayed lines stop and its Complete line is said) while the round still goes out as one request. A `BatchCaller` that never calls it works as before.

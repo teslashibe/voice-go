@@ -117,3 +117,24 @@ func TestScoresWithoutSegmentTimesArePlainAverages(t *testing.T) {
 }
 
 func ptr(v float64) *float64 { return &v }
+
+func TestLanguageDetectedOnlyWhenTheRequestNamedNone(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, lang string
+		want             bool
+	}{
+		{"detected", `{"text":"hola","language":"spanish"}`, "", true},
+		{"echoed", `{"text":"hello","language":"english"}`, "en", false},
+		{"not given", `{"text":"hello"}`, "", false},
+		{"asked, not given", `{"text":"hello"}`, "en", false},
+	} {
+		srv, _ := formatServer(t, tc.body)
+		tr, err := (&OpenAI{BaseURL: srv.URL + "/v1", Model: "asr", VerboseJSON: true}).Transcribe(context.Background(), make([]int16, 1600), tc.lang)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tr.LanguageDetected != tc.want {
+			t.Fatalf("%s: language %q, detected %v, want %v", tc.name, tr.Language, tr.LanguageDetected, tc.want)
+		}
+	}
+}

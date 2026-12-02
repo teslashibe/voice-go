@@ -24,6 +24,11 @@ type Transcript struct {
 	// servers a code such as "en". It is empty when the answer did not say,
 	// which is usual unless OpenAI.VerboseJSON is set.
 	Language string
+	// LanguageDetected is true when the request named no language and the
+	// server returned one, so Language is what the server detected. It is
+	// false when Language is empty or only echoes the language the request
+	// named.
+	LanguageDetected bool
 	// Confidence is how sure the model was of the text, from 0 to 1: e
 	// raised to the segments' average log probability (avg_logprob),
 	// weighted by each segment's length. It is nil when the answer carried
@@ -134,6 +139,9 @@ func (c *OpenAI) Transcribe(ctx context.Context, pcm16k []int16, lang string) (T
 	wait := c.wait(len(pcm16k))
 	for attempt := 0; ; attempt++ {
 		tr, err := c.send(ctx, body.Bytes(), w.FormDataContentType(), wait)
+		if err == nil {
+			tr.LanguageDetected = lang == "" && tr.Language != ""
+		}
 		if err == nil || attempt >= retries || ctx.Err() != nil || !retryable(err) {
 			return tr, err
 		}

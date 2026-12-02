@@ -63,6 +63,7 @@ func Run(ctx context.Context, d Deps, in Input) (Result, error) {
 		tr.Text = strings.TrimSpace(tr.Text)
 		r.res.Transcript = tr.Text
 		r.res.Language, r.res.Confidence, r.res.NoSpeechProb = tr.Language, tr.Confidence, tr.NoSpeechProb
+		r.res.LanguageDetected = tr.LanguageDetected
 		r.res.Timing.Transcribed = r.since()
 		if r.res.Transcript != "" && d.Ignore != nil && d.Ignore(tr) {
 			r.res.Ignored = true

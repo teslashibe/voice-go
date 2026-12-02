@@ -97,6 +97,7 @@ type markInfo struct {
 
 type job struct {
 	name          string
+	seq           int // order the job was started in
 	kind          EntryKind
 	isTurn        bool
 	interruptible bool
@@ -104,10 +105,13 @@ type job struct {
 	cancel        context.CancelFunc
 	utt           *utterance
 	cut           bool
-	text          string  // a line job's text
-	opening       bool    // a turn that speaks first (FirstMessageFromModel)
-	say           *sayReq // the request a Say job answers
-	sayPending    int     // its marks not yet heard
+	text          string       // a line job's text
+	sentences     []string     // a line job's sentences, in order
+	stalled       bool         // the voice gave no audio within the line's synthesis bound (set before jobDone)
+	opening       bool         // a turn that speaks first (FirstMessageFromModel)
+	say           *sayReq      // the request a Say job answers
+	resay         *detachedSay // a Say request a Hold took from this job while it was still sending, said again once it stops
+	sayPending    int          // its marks not yet heard
 	sayErr        error
 	sayTimer      turn.Timer // ends the wait for a Say job's marks
 	playEnd       time.Time  // when the job's audio queued so far should finish playing (guarded by call.mu)
@@ -383,6 +387,13 @@ func (c *call) run(ctx context.Context) (EndReason, error) {
 	c.dropMarks()
 	for _, j := range c.says {
 		c.answerSay(j, ErrCallEnded)
+		if r := j.resay; r != nil {
+			j.resay = nil
+			select {
+			case r.req.done <- ErrCallEnded:
+			default:
+			}
+		}
 	}
 	for m, j := range c.sayWait {
 		delete(c.sayWait, m)
@@ -812,7 +823,7 @@ func (c *call) dropMarks() []markInfo {
 		if info.kind == EntrySay {
 			if j := c.sayWait[m]; j != nil {
 				delete(c.sayWait, m)
-				c.answerSay(j, ErrNotHeard)
+				c.answerSay(j, ErrSayCut)
 			} else {
 				c.droppedSay[m] = true
 			}
@@ -852,7 +863,7 @@ func (c *call) newJob(kind EntryKind, isTurn, interruptible bool) *job {
 	if isTurn {
 		prefix = "t"
 	}
-	j := &job{name: fmt.Sprintf("%s%d", prefix, c.jobSeq), kind: kind, isTurn: isTurn,
+	j := &job{name: fmt.Sprintf("%s%d", prefix, c.jobSeq), seq: c.jobSeq, kind: kind, isTurn: isTurn,
 		interruptible: interruptible, notes: map[string]turn.Sentence{}}
 	j.ctx, j.cancel = context.WithCancel(c.ctx)
 	if kind != EntryIdle {
@@ -979,39 +990,67 @@ func later(a, b time.Time) time.Time {
 
 // startLine plays a fixed line from the line cache, one mark per sentence.
 func (c *call) startLine(text string, kind EntryKind, interruptible bool) *job {
+	return c.startSentences(text, turn.SplitSentences(text), kind, interruptible, 0)
+}
+
+// startSentences plays sentences from the line cache, one mark per
+// sentence; text is the line as a whole, for the history. A positive stall
+// bounds how long the voice may go without giving audio for a sentence
+// (before its first audio and between pieces, not counting the time the
+// line takes to accept them): past it the sentence is given up, no later
+// sentence is made, and the job is marked stalled.
+func (c *call) startSentences(text string, sentences []string, kind EntryKind, interruptible bool, stall time.Duration) *job {
 	j := c.newJob(kind, false, interruptible)
 	j.text = text
+	j.sentences = sentences
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
 		play := c.player(j)
 		var sents []turn.Sentence
-		for i, s := range turn.SplitSentences(text) {
+		for i, s := range sentences {
 			if j.ctx.Err() != nil {
 				break
 			}
 			sen := turn.Sentence{Text: s, Kind: turn.KindReply, Message: 0}
-			ch, err := c.cfg.Lines.Speak(j.ctx, s, c.cfg.VoiceLanguage)
+			w := c.newStallWatch(j.ctx, stall)
+			ch, err := c.cfg.Lines.Speak(w.ctx, s, c.cfg.VoiceLanguage)
 			if err != nil {
+				stalled := w.stop()
 				sents = append(sents, sen)
+				if stalled {
+					j.stalled = true
+					break
+				}
 				continue
 			}
 			var n int
 			ok := true
-			for chunk := range ch {
-				if !ok || chunk.Err != nil || len(chunk.PCM) == 0 {
+			for open := true; open; {
+				var chunk tts.Chunk
+				select {
+				case chunk, open = <-ch:
+				case <-w.ctx.Done():
+					// Cancelled or stalled: don't wait for a voice that may
+					// never close its stream.
+					open, ok = false, false
+				}
+				if !open || !ok || chunk.Err != nil || len(chunk.PCM) == 0 {
 					ok = ok && chunk.Err == nil
 					continue
 				}
 				if n == 0 {
 					sen.Sent = c.clock.Now()
 				}
+				w.pause() // the time the line takes to accept audio isn't the voice's
 				if play(j.ctx, chunk.PCM, "") != nil {
 					ok = false
 					continue
 				}
+				w.arm()
 				n += len(chunk.PCM)
 			}
+			stalled := w.stop() && !ok
 			sen.Audio = time.Duration(n) * time.Second / tts.SampleRate
 			if n > 0 && ok && j.ctx.Err() == nil {
 				sen.Mark = fmt.Sprintf("%s.%d", j.name, i+1)
@@ -1021,10 +1060,71 @@ func (c *call) startLine(text string, kind EntryKind, interruptible bool) *job {
 				}
 			}
 			sents = append(sents, sen)
+			if stalled {
+				j.stalled = true
+				break
+			}
 		}
 		c.send(jobDone{job: j, sents: sents})
 	}()
 	return j
+}
+
+// stallWatch cancels its context once it has stayed armed for its bound.
+type stallWatch struct {
+	c      *call
+	ctx    context.Context
+	cancel context.CancelFunc
+	bound  time.Duration
+	mu     sync.Mutex
+	timer  turn.Timer
+	fired  bool
+}
+
+// newStallWatch returns an armed watch over a child of ctx. A bound of zero
+// or less never fires.
+func (c *call) newStallWatch(ctx context.Context, bound time.Duration) *stallWatch {
+	w := &stallWatch{c: c, bound: bound}
+	w.ctx, w.cancel = context.WithCancel(ctx)
+	w.arm()
+	return w
+}
+
+// arm starts the bound afresh.
+func (w *stallWatch) arm() {
+	if w.bound <= 0 {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.timer != nil {
+		w.timer.Stop()
+	}
+	w.timer = w.c.clock.AfterFunc(w.bound, func() {
+		w.mu.Lock()
+		w.fired = true
+		w.mu.Unlock()
+		w.cancel()
+	})
+}
+
+// pause stops the bound until the next arm.
+func (w *stallWatch) pause() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.timer != nil {
+		w.timer.Stop()
+		w.timer = nil
+	}
+}
+
+// stop ends the watch, releases its context and reports whether it fired.
+func (w *stallWatch) stop() bool {
+	w.pause()
+	w.cancel()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.fired
 }
 
 func (c *call) startTurn(t pendingTurn) {
@@ -1222,11 +1322,15 @@ func (c *call) onJobDone(d jobDone) {
 	case j.kind == EntryFirst, j.kind == EntryResume, j.kind == EntrySay:
 		content := strings.Join(texts(d.sents), " ")
 		if content != "" {
-			c.pendingHist = append(c.pendingHist, turn.Result{Cancelled: j.cut || len(d.sents) < len(turn.SplitSentences(j.text)),
+			c.pendingHist = append(c.pendingHist, turn.Result{Cancelled: j.cut || len(d.sents) < len(j.sentences),
 				Messages: []llm.Message{{Role: "assistant", Content: j.text}}, Sentences: d.sents})
 		}
 		if j.kind == EntrySay {
 			c.sayFinished(j, d.sents)
+			if r := j.resay; r != nil {
+				j.resay = nil
+				c.resay(*r)
+			}
 		}
 	case j == c.closing:
 		c.arm(timerClosing, j.audio+2*time.Second) // in case the line never reports the marks

@@ -57,6 +57,10 @@ type CallerTurn struct {
 	Language     string
 	Confidence   *float64
 	NoSpeechProb *float64
+	// LanguageDetected is set when Language is what the transcriber
+	// detected, because Config.Language named none, rather than an echo of
+	// the language the request named; see stt.Transcript.LanguageDetected.
+	LanguageDetected bool
 }
 
 // BotEntry is one sentence the agent sent to the line.
@@ -109,7 +113,8 @@ type CallEnded struct {
 // callerTurn is a CallerTurn for words the transcriber gave in tr.
 func callerTurn(text string, tr stt.Transcript, start, end time.Duration) CallerTurn {
 	return CallerTurn{Text: text, Start: start, End: end,
-		Language: tr.Language, Confidence: tr.Confidence, NoSpeechProb: tr.NoSpeechProb}
+		Language: tr.Language, Confidence: tr.Confidence, NoSpeechProb: tr.NoSpeechProb,
+		LanguageDetected: tr.LanguageDetected}
 }
 
 func (CallerTurn) event()  {}
