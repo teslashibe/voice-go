@@ -213,6 +213,11 @@ type TurnCheck struct {
 	Transcript    string        // the caller's words so far
 	LastAgentLine string        // the last sentence the caller heard from the agent
 	Pause         time.Duration // silence since the caller last spoke
+	// AskedAt is the session clock's time when Pause was measured, before
+	// the utterance was transcribed. Pause holds at that instant, so a check
+	// that waits for a longer pause counts from here: the pause now is
+	// Pause + clock.Since(AskedAt), with Config.Clock.
+	AskedAt time.Time
 }
 
 // TurnDecision is EndOfTurnCheck's answer.

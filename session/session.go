@@ -525,7 +525,7 @@ func (c *call) maybeAskEndOfTurn(u *utterance) {
 	}
 	u.checkedVoice, u.checkPending = at, true
 	pcm := c.audioBetween(u.start-preroll, c.pos)
-	check := TurnCheck{Audio: pcm, LastAgentLine: c.lastHeard, Pause: c.pos - at}
+	check := TurnCheck{Audio: pcm, LastAgentLine: c.lastHeard, Pause: c.pos - at, AskedAt: c.clock.Now()}
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()

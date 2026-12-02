@@ -69,9 +69,9 @@ With Fiber v3 and `github.com/gofiber/contrib/v3/websocket`, pass the handler's 
 
 ## Status
 
-v0.2.2 is the current version
+v0.2.3 is the current version
 
-v0.2.0 added what a live clinic line needed from v0.1: wait fillers with a keep-alive and per-tool phrases, batch tool calls with the conversation, a text end-of-turn check that can end a turn early, `Say` and `Release` for transfers that keep the line, a hallucination filter, an echo guard, a Smart Turn pool for concurrent calls, and transcript language and confidence. v0.2.1 added per-result reporting from batch tool calls, the transcript's language and confidence on each turn, `Hold` and `Resume` for a call, and a timeout on `Say`. v0.2.2 says whether the transcript's language was detected, bounds a `Say` whose voice stalls, tells a `Say` timeout from a cut, keeps a playing `Say` through `Hold`, and says when a `Hold` or `Resume` was not applied because its context ended first. Every package is tested with fakes and synthetic audio under the race detector. See [CHANGELOG.md](CHANGELOG.md).
+v0.2.0 added what a live clinic line needed from v0.1: wait fillers with a keep-alive and per-tool phrases, batch tool calls with the conversation, a text end-of-turn check that can end a turn early, `Say` and `Release` for transfers that keep the line, a hallucination filter, an echo guard, a Smart Turn pool for concurrent calls, and transcript language and confidence. v0.2.1 added per-result reporting from batch tool calls, the transcript's language and confidence on each turn, `Hold` and `Resume` for a call, and a timeout on `Say`. v0.2.2 says whether the transcript's language was detected, bounds a `Say` whose voice stalls, tells a `Say` timeout from a cut, keeps a playing `Say` through `Hold`, and says when a `Hold` or `Resume` was not applied because its context ended first. v0.2.3 adds the time an end-of-turn check's pause was measured, so a check that waits for a longer pause counts from the right moment. Every package is tested with fakes and synthetic audio under the race detector. See [CHANGELOG.md](CHANGELOG.md).
 
 Planned: ElevenLabs realtime speech to text with a batch fallback, local sherpa-onnx models, a per-turn telemetry schema with Prometheus metrics, and the replay harness that scores a pipeline against recorded calls.
 

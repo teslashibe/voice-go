@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.2.3
+
+- `session.TurnCheck.AskedAt`: the session clock's time when `Pause` was measured, before the utterance was transcribed. A check that holds the turn until a longer pause can count from it (`Pause + clock.Since(AskedAt)`) instead of from when its own answer is ready, so transcription time no longer lengthens the wait.
+
 ## v0.2.2
 
 - `stt.Transcript.LanguageDetected`, `session.CallerTurn.LanguageDetected` and `turn.Result.LanguageDetected`: true only when the request named no language and the server returned one, so callers can tell a detected `Language` from one that echoes `Config.Language` or `Input.Lang`. `stt.OpenAI` sets it.
