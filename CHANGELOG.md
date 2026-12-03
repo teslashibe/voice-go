@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.4
+
+- `session.Idle.Generate`, `Idle.GenerateTimeout`, `IdleInput` and `DefaultIdleGenerateTimeout` (3 s): an idle line written when it falls due instead of the next fixed line. `IdleInput` carries the conversation so far (system prompt and the history as heard), how many idle lines this silence has had and which, and how long the silence is. The line counts toward `Max`, can be cut into, is reported as `EntryIdle` and stays out of the history, as fixed idle lines do. It is spoken through `Voice`, not the line cache. If the caller starts speaking while it is being written, its context is cancelled and the answer dropped, and their words are a turn as usual; a `Say`, `Hold`, `Release` or the call ending drop it too. An error, an empty answer or a timeout says the next of `Lines` instead, or nothing when there are none. `Idle.Max` now needs `Lines` or `Generate`.
+- `session.IdleFromModel(model, instruction)`: an `Idle.Generate` that sends the model the conversation and the instruction as a user message, with no tools, and says the trimmed answer.
+- `session.LineGone(ctx)`: a channel, readable from a tool's context (and from `EndOfTurnCheck`'s and `Idle.Generate`'s), that closes the moment the line's `Done` fires, the caller's audio ends or the session hangs up. The tool's own context is still not cancelled, and `CallEnded` still comes after every tool has returned. It stays open after `Release`.
+- `session.ReplyHeard`: a new `Event`, sent right after the last sentence's `BotEntry` when the caller heard every sentence of a turn's reply in full, with the reply's text, its sentence count and `First` for a greeting the model wrote. A cut or cancelled reply gets none. Observers that log unknown events will see it.
+
 ## v0.2.3
 
 - `session.TurnCheck.AskedAt`: the session clock's time when `Pause` was measured, before the utterance was transcribed. A check that holds the turn until a longer pause can count from it (`Pause + clock.Since(AskedAt)`) instead of from when its own answer is ready, so transcription time no longer lengthens the wait.

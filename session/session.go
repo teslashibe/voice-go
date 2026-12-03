@@ -84,8 +84,11 @@ func (s *Session) newCall(ctx context.Context, line Line) (*call, error) {
 		picker:     fillers.NewPicker(cfg.WaitFillers, cfg.Rand),
 		sayWait:    map[string]*job{},
 		droppedSay: map[string]bool{},
+		replyWait:  map[string]*replyWatch{},
+		gone:       make(chan struct{}),
 	}
-	c.ctx, c.cancel = context.WithCancel(context.WithoutCancel(ctx))
+	base := context.WithValue(context.WithoutCancel(ctx), lineGoneKey{}, (<-chan struct{})(c.gone))
+	c.ctx, c.cancel = context.WithCancel(base)
 	return c, nil
 }
 
@@ -244,8 +247,10 @@ type call struct {
 	sayEnd       time.Time // when Say audio sent so far should finish playing
 	lineEnd      time.Time // when all agent audio sent so far should finish playing
 	speaking     atomic.Bool
-	lastSpeech   atomic.Int64 // unix nanoseconds of the last frame the caller was speaking, 0 when never
-	saying       atomic.Int32 // Say lines in progress
+	lastSpeech   atomic.Int64  // unix nanoseconds of the last frame the caller was speaking, 0 when never
+	saying       atomic.Int32  // Say lines in progress
+	gone         chan struct{} // closed once the line is gone (LineGone)
+	goneOnce     sync.Once
 
 	// Everything below belongs to the loop goroutine.
 	det      vad.Detector
@@ -270,11 +275,14 @@ type call struct {
 	history     []llm.Message
 	pendingHist []turn.Result
 	heard       map[string]bool
+	replyWait   map[string]*replyWatch // reply marks not yet heard, for ReplyHeard
 
 	quiet       bool
 	activity    bool
 	silenceBase time.Time
 	idleCount   int
+	idleSaid    []string // idle lines said in this silence
+	idleGen     *idleGen // Idle.Generate writing the next idle line
 	timerGen    [numTimers]int
 	timers      [numTimers]turn.Timer
 
@@ -353,6 +361,17 @@ func (c *call) run(ctx context.Context) (EndReason, error) {
 		c.job = c.startLine(c.cfg.FirstMessage, EntryFirst, c.cfg.FirstMessageInterruptible)
 	}
 	inbound, played, done := c.line.Inbound(), c.line.Played(), c.line.Done()
+	// LineGone closes the moment the line's Done does, even while the loop
+	// is busy or waiting on a tool to finish.
+	watchStop, watchDone := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-done:
+			c.lineGone()
+		case <-watchStop:
+		}
+	}()
 	c.after()
 	for !c.finished {
 		select {
@@ -363,6 +382,7 @@ func (c *call) run(ctx context.Context) (EndReason, error) {
 			c.finish(EndLineClosed, nil)
 		case pcm, ok := <-inbound:
 			if !ok {
+				c.lineGone()
 				c.finish(EndLineClosed, nil)
 				break
 			}
@@ -380,9 +400,12 @@ func (c *call) run(ctx context.Context) (EndReason, error) {
 	for k := range c.timers {
 		c.disarm(timerKind(k))
 	}
+	c.dropIdleGen()
 	c.cancel()
 	close(c.quit)
 	c.wg.Wait()
+	close(watchStop)
+	<-watchDone
 	c.drainPlayed()
 	c.dropMarks()
 	for _, j := range c.says {
@@ -417,10 +440,14 @@ func (c *call) finish(r EndReason, err error) {
 }
 
 func (c *call) hangup() {
+	c.lineGone()
 	hctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = c.line.Hangup(hctx)
 }
+
+// lineGone closes the channel LineGone returns.
+func (c *call) lineGone() { c.goneOnce.Do(func() { close(c.gone) }) }
 
 func (c *call) prefill() {
 	req := llm.Request{Messages: []llm.Message{{Role: "system", Content: c.cfg.SystemPrompt}},
@@ -633,6 +660,7 @@ func (c *call) onSpeechStart(at time.Duration) {
 		}
 		return
 	}
+	c.dropIdleGen() // the caller spoke first: no idle line now
 	u := &utterance{start: at, startAt: c.clockAt(at), lastCheck: at}
 	if c.agentActive() {
 		u.mode = uttOver
@@ -820,6 +848,7 @@ func (c *call) dropMarks() []markInfo {
 	for m, info := range dropped {
 		c.observe(c.entry(info, false))
 		out = append(out, info)
+		c.dropReplyWatch(m)
 		if info.kind == EntrySay {
 			if j := c.sayWait[m]; j != nil {
 				delete(c.sayWait, m)
@@ -847,6 +876,7 @@ func (c *call) onPlayed(m string) {
 		c.lastHeard = info.s.Text
 		c.observe(c.entry(info, true))
 	}
+	c.replyMarkHeard(m)
 	if j := c.sayWait[m]; j != nil {
 		delete(c.sayWait, m)
 		if j.sayPending--; j.sayPending == 0 {
@@ -1000,6 +1030,11 @@ func (c *call) startLine(text string, kind EntryKind, interruptible bool) *job {
 // line takes to accept them): past it the sentence is given up, no later
 // sentence is made, and the job is marked stalled.
 func (c *call) startSentences(text string, sentences []string, kind EntryKind, interruptible bool, stall time.Duration) *job {
+	return c.speak(c.cfg.Lines, text, sentences, kind, interruptible, stall)
+}
+
+// speak is startSentences through voice.
+func (c *call) speak(voice tts.Voice, text string, sentences []string, kind EntryKind, interruptible bool, stall time.Duration) *job {
 	j := c.newJob(kind, false, interruptible)
 	j.text = text
 	j.sentences = sentences
@@ -1014,7 +1049,7 @@ func (c *call) startSentences(text string, sentences []string, kind EntryKind, i
 			}
 			sen := turn.Sentence{Text: s, Kind: turn.KindReply, Message: 0}
 			w := c.newStallWatch(j.ctx, stall)
-			ch, err := c.cfg.Lines.Speak(w.ctx, s, c.cfg.VoiceLanguage)
+			ch, err := voice.Speak(w.ctx, s, c.cfg.VoiceLanguage)
 			if err != nil {
 				stalled := w.stop()
 				sents = append(sents, sen)
@@ -1277,6 +1312,10 @@ func (c *call) onEvent(e any) {
 		e.done <- c.hold(e.on)
 	case sayTimedOut:
 		c.sayTimedOut(e.job)
+	case idleGenDone:
+		c.onIdleGen(e.g, e.text, e.err == nil, context.Canceled)
+	case idleGenTimedOut:
+		c.onIdleGen(e.g, "", false, errIdleTimeout)
 	case *interjectReq:
 		if e.job == c.job {
 			c.ijReq = e
@@ -1314,6 +1353,7 @@ func (c *call) onJobDone(d jobDone) {
 			c.resume = nil // a caller turn followed the barge-in
 		}
 		c.pendingHist = append(c.pendingHist, r)
+		c.watchReply(j, r)
 		tt := TurnTimings{At: c.since(c.clock.Now()), Timing: r.Timing, Fallback: r.Fallback, Cancelled: r.Cancelled}
 		if d.err != nil && !r.Cancelled {
 			tt.Err = d.err
@@ -1396,9 +1436,7 @@ func (c *call) onTimer(k timerKind) {
 	switch k {
 	case timerIdle:
 		if c.quiet && !c.held && c.idleCount < c.cfg.Idle.Max {
-			c.idleCount++
-			lines := c.cfg.Idle.Lines
-			c.job = c.startLine(lines[(c.idleCount-1)%len(lines)], EntryIdle, true)
+			c.startIdle()
 		}
 	case timerSilence:
 		if c.quiet {
@@ -1427,6 +1465,7 @@ func (c *call) end(reason EndReason, msg string) {
 		return
 	}
 	c.ending = reason
+	c.dropIdleGen()
 	c.disarm(timerIdle)
 	c.disarm(timerSilence)
 	c.disarm(timerResume)
@@ -1466,7 +1505,7 @@ func (c *call) after() {
 		c.toolWait = false
 		c.mu.Unlock()
 	}
-	idleAgent := c.job == nil && c.outstanding() == 0 && len(c.says) == 0
+	idleAgent := c.job == nil && c.outstanding() == 0 && len(c.says) == 0 && c.idleGen == nil
 	if c.ending == "" && !c.held && idleAgent && len(c.queued) > 0 && c.utt == nil && c.sttPending == 0 && c.next == nil {
 		q := strings.Join(c.queued, " ")
 		c.queued = nil
@@ -1504,6 +1543,7 @@ func (c *call) after() {
 	if c.activity || c.silenceBase.IsZero() {
 		c.silenceBase = now
 		c.activity = false
+		c.idleSaid = nil
 	}
 	if c.cfg.Idle.Max > c.idleCount {
 		c.arm(timerIdle, c.cfg.Idle.After)
@@ -1637,4 +1677,83 @@ func (c *call) ignoredText(text string, conf *float64) bool {
 		}
 	}
 	return false
+}
+
+// ---- replies heard ----
+
+// replyWatch is a finished turn's reply waiting for its marks.
+type replyWatch struct {
+	ev      ReplyHeard
+	marks   []string
+	pending int
+}
+
+// watchReply reports ReplyHeard once every sentence of a finished turn's
+// reply has been heard, at once if it already has.
+func (c *call) watchReply(j *job, r turn.Result) {
+	if r.Cancelled {
+		return
+	}
+	w := &replyWatch{ev: ReplyHeard{First: j.opening}}
+	var texts []string
+	for _, s := range r.Sentences {
+		if s.Kind != turn.KindReply || s.Message < 0 {
+			continue
+		}
+		if s.Mark == "" {
+			return // not sent in full
+		}
+		texts = append(texts, s.Text)
+		w.marks = append(w.marks, s.Mark)
+	}
+	if len(w.marks) == 0 {
+		return
+	}
+	c.mu.Lock()
+	for _, m := range w.marks {
+		if c.heard[m] {
+			continue
+		}
+		if _, queued := c.marks[m]; !queued {
+			c.mu.Unlock()
+			return // dropped by a clear
+		}
+		w.pending++
+	}
+	c.mu.Unlock()
+	w.ev.Text, w.ev.Sentences = strings.Join(texts, " "), len(texts)
+	if w.pending == 0 {
+		w.ev.At = c.since(c.clock.Now())
+		c.observe(w.ev)
+		return
+	}
+	for _, m := range w.marks {
+		if !c.heard[m] {
+			c.replyWait[m] = w
+		}
+	}
+}
+
+// replyMarkHeard counts a heard mark toward its reply.
+func (c *call) replyMarkHeard(m string) {
+	w := c.replyWait[m]
+	if w == nil {
+		return
+	}
+	delete(c.replyWait, m)
+	if w.pending--; w.pending == 0 {
+		w.ev.At = c.since(c.clock.Now())
+		c.observe(w.ev)
+	}
+}
+
+// dropReplyWatch gives up on the reply a dropped mark belongs to.
+func (c *call) dropReplyWatch(m string) {
+	w := c.replyWait[m]
+	if w == nil {
+		return
+	}
+	for _, x := range w.marks {
+		delete(c.replyWait, x)
+	}
 }

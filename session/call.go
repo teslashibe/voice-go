@@ -316,6 +316,7 @@ func (c *call) startSay(req *sayReq) {
 		req.done <- nil
 		return
 	}
+	c.dropIdleGen() // the agent is about to talk: no idle line now
 	j := c.startSentences(req.text, turn.SplitSentences(req.text), EntrySay, false, synthTimeout(req.opt))
 	j.say = req
 	c.says = append(c.says, j)
@@ -434,6 +435,7 @@ func (c *call) release() {
 	if c.finished {
 		return
 	}
+	c.dropIdleGen()
 	if j := c.job; j != nil {
 		j.cut = true
 		j.cancel()
@@ -464,6 +466,7 @@ func (c *call) hold(on bool) error {
 		return nil
 	}
 	c.held = true
+	c.dropIdleGen()
 	c.disarm(timerResume)
 	c.resume = nil
 	modelAudio := c.job != nil

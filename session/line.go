@@ -37,3 +37,19 @@ type Line interface {
 	// Done closes once the line is gone, whoever ended it.
 	Done() <-chan struct{}
 }
+
+type lineGoneKey struct{}
+
+// LineGone returns a channel that closes the moment the call's line is
+// gone: its Done fires, the caller's audio ends, or the session hangs up.
+// ctx is any context the session hands out for a call: a tool call's, the
+// EndOfTurnCheck hook's or Idle.Generate's. A tool's own context is not
+// cancelled when the caller hangs up, so a booking the caller asked for
+// still goes through, and the call's CallEnded still waits for the tool to
+// return; a tool that would rather stop, or answer differently, selects on
+// this. It stays open when Release hands the line on. For a ctx that no
+// call handed out it returns nil, which never closes.
+func LineGone(ctx context.Context) <-chan struct{} {
+	ch, _ := ctx.Value(lineGoneKey{}).(<-chan struct{})
+	return ch
+}

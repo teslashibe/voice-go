@@ -38,7 +38,7 @@ const (
 
 // Event is something that happened on a call. Times are from call start.
 // It is one of CallerTurn, BotEntry, ToolCall, ToolResult, TurnTimings,
-// BargedIn or CallEnded.
+// ReplyHeard, BargedIn or CallEnded.
 type Event interface{ event() }
 
 // CallerTurn is something the caller said.
@@ -124,3 +124,20 @@ func (ToolResult) event()  {}
 func (TurnTimings) event() {}
 func (BargedIn) event()    {}
 func (CallEnded) event()   {}
+
+// ReplyHeard says the caller heard a turn's reply in full: the turn ran to
+// the end and the line reported every sentence of the model's words (its
+// own sentences, not fillers, tool lines or the fallback) as played. It
+// comes right after the BotEntry of the last of them. A turn that was cut,
+// or whose reply had any sentence cut or not sent in full, gets none, and
+// so does a turn with no words of the model's.
+type ReplyHeard struct {
+	At        time.Duration
+	Text      string // the reply's sentences, joined by spaces
+	Sentences int    // how many sentences the reply had
+	// First is set for the greeting the model wrote
+	// (Config.FirstMessageFromModel).
+	First bool
+}
+
+func (ReplyHeard) event() {}

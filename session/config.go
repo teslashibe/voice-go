@@ -36,6 +36,9 @@ const (
 	// DefaultEchoThreshold is a sensible BargeIn.EchoThreshold: more than
 	// 60% of the interruption's words heard in the agent's own sentence.
 	DefaultEchoThreshold = 0.6
+	// DefaultIdleGenerateTimeout bounds Idle.Generate when
+	// Idle.GenerateTimeout is zero.
+	DefaultIdleGenerateTimeout = 3 * time.Second
 )
 
 // DefaultAckPhrases are backchannels that never interrupt the agent. Set
@@ -205,6 +208,24 @@ type Idle struct {
 	// so Max caps idle lines over the whole call. False starts the count
 	// again each time the caller speaks.
 	KeepCount bool
+	// Generate, when set, writes each idle line when it falls due, in place
+	// of the next of Lines (IdleFromModel asks the session's model). The
+	// line it writes is said like a fixed idle line: it counts toward Max,
+	// the caller can cut into it, it is reported as a BotEntry of kind
+	// EntryIdle, and like a fixed idle line it stays out of the model's
+	// history. It is spoken through Voice, not the line cache, so the cache
+	// doesn't keep every line ever written. While it runs the agent counts
+	// as quiet to the caller: if they start speaking, ctx is cancelled, its
+	// answer is dropped and their words are a turn as usual. A Say, Hold,
+	// Release or the call ending drop it too. When it fails, returns only
+	// spaces or takes longer than GenerateTimeout, the next of Lines is said
+	// instead, or nothing when Lines is empty; the attempt still counts
+	// toward Max, and the next idle line falls due After later. ctx carries
+	// LineGone and ends with the call.
+	Generate func(ctx context.Context, in IdleInput) (string, error)
+	// GenerateTimeout bounds Generate, on the session clock;
+	// DefaultIdleGenerateTimeout when zero.
+	GenerateTimeout time.Duration
 }
 
 // TurnCheck is what EndOfTurnCheck is asked at a pause.
@@ -259,6 +280,9 @@ func (c *Config) defaults() {
 	if c.BargeIn.AckPhrases == nil {
 		c.BargeIn.AckPhrases = DefaultAckPhrases
 	}
+	if c.Idle.GenerateTimeout == 0 {
+		c.Idle.GenerateTimeout = DefaultIdleGenerateTimeout
+	}
 	if c.Clock == nil {
 		c.Clock = turn.SystemClock{}
 	}
@@ -295,6 +319,7 @@ func (c *Config) validate() error {
 		"EndOfTurnWait": c.EndOfTurnWait, "ToolTimeout": c.ToolTimeout, "BargeIn.MinVoice": c.BargeIn.MinVoice,
 		"Idle.After": c.Idle.After, "SilenceTimeout": c.SilenceTimeout, "MaxDuration": c.MaxDuration,
 		"BargeIn.Backoff": c.BargeIn.Backoff, "EndOfTurnCheckPause": c.EndOfTurnCheckPause,
+		"Idle.GenerateTimeout": c.Idle.GenerateTimeout,
 	} {
 		if d < 0 {
 			errs = append(errs, fmt.Errorf("%s is negative", name))
@@ -306,8 +331,8 @@ func (c *Config) validate() error {
 	if c.BargeIn.EchoThreshold < 0 || c.BargeIn.EchoThreshold > 1 || c.MinConfidence < 0 || c.MinConfidence > 1 {
 		errs = append(errs, errors.New("BargeIn.EchoThreshold and MinConfidence must be between 0 and 1"))
 	}
-	if c.Idle.Max > 0 && (c.Idle.After <= 0 || len(c.Idle.Lines) == 0) {
-		errs = append(errs, errors.New("Idle.Max needs Idle.After and Idle.Lines"))
+	if c.Idle.Max > 0 && (c.Idle.After <= 0 || len(c.Idle.Lines) == 0 && c.Idle.Generate == nil) {
+		errs = append(errs, errors.New("Idle.Max needs Idle.After, and Idle.Lines or Idle.Generate"))
 	}
 	for name, tl := range c.ToolLines {
 		for _, d := range tl.Delayed {
