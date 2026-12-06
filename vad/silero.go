@@ -44,6 +44,13 @@ var _ Detector = (*Silero)(nil)
 
 // NewSilero opens the model file. Call InitRuntime first.
 func NewSilero(modelPath string) (*Silero, error) {
+	return NewSileroWithOptions(modelPath, nil)
+}
+
+// NewSileroWithOptions opens the model with caller-supplied ONNX session options.
+// A nil options value uses the defaults. The caller owns options and may destroy
+// them after this function returns. Call InitRuntime before opening the model.
+func NewSileroWithOptions(modelPath string, options *ort.SessionOptions) (*Silero, error) {
 	s := &Silero{}
 	var err error
 	if s.input, err = ort.NewEmptyTensor[float32](ort.NewShape(1, sileroContext+FrameSamples)); err != nil {
@@ -67,7 +74,7 @@ func NewSilero(modelPath string) (*Silero, error) {
 	}
 	s.session, err = ort.NewAdvancedSession(modelPath,
 		[]string{"input", "state", "sr"}, []string{"output", "stateN"},
-		[]ort.Value{s.input, s.state, s.sr}, []ort.Value{s.output, s.stateN}, nil)
+		[]ort.Value{s.input, s.state, s.sr}, []ort.Value{s.output, s.stateN}, options)
 	if err != nil {
 		s.Close()
 		return nil, fmt.Errorf("vad: open %s: %w", modelPath, err)
