@@ -10,6 +10,7 @@ import (
 )
 
 type item struct {
+	ready time.Duration
 	text  string
 	kind  Kind
 	msg   int // assistant message index, -1 for fixed lines
@@ -36,6 +37,7 @@ type speaker struct {
 	rounds     []int
 	voiceErr   error
 	marks      int
+	sequence   int
 }
 
 func newSpeaker(r *run, lang string) *speaker {
@@ -47,6 +49,9 @@ func newSpeaker(r *run, lang string) *speaker {
 
 func (s *speaker) enqueue(it item) {
 	s.mu.Lock()
+	if s.r.d.OnSentenceTiming != nil {
+		it.ready = s.r.since()
+	}
 	s.pending++
 	s.mu.Unlock()
 	s.queue <- it
@@ -126,6 +131,12 @@ func (s *speaker) speak(it item) {
 	sen := Sentence{Text: it.text, Kind: it.kind, Tool: it.tool, Message: it.msg}
 	sctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	var timing SentenceTiming
+	if d.OnSentenceTiming != nil {
+		s.sequence++
+		timing = SentenceTiming{TurnID: s.r.in.ID, Sequence: s.sequence, Ready: it.ready, SynthesisStart: s.r.since()}
+		defer func() { d.OnSentenceTiming(timing) }()
+	}
 	var n int64
 	ch, err := voice.Speak(sctx, it.text, s.lang)
 	if err != nil {
@@ -153,6 +164,10 @@ func (s *speaker) speak(it item) {
 			now := s.r.clock.Now()
 			if n == 0 {
 				sen.Sent = now
+				if d.OnSentenceTiming != nil {
+					timing.FirstAudio = now.Sub(s.r.start)
+					timing.HasAudio = true
+				}
 			}
 			if d.Play != nil {
 				if err := d.Play(ctx, c.PCM, ""); err != nil {
@@ -160,6 +175,10 @@ func (s *speaker) speak(it item) {
 					cancel()
 					continue
 				}
+			}
+			if n == 0 && d.OnSentenceTiming != nil && d.Play != nil {
+				timing.FirstPlay = s.r.since()
+				timing.Played = true
 			}
 			n += int64(len(c.PCM))
 			s.mu.Lock()
