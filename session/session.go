@@ -1206,7 +1206,8 @@ func (c *call) startOpening() {
 func (c *call) turnInput(j *job) turn.Input {
 	cfg := c.cfg
 	return turn.Input{
-		Lang: cfg.Language, VoiceLang: cfg.VoiceLanguage,
+		CanSplitFirstClause: cfg.CanSplitFirstClause,
+		Lang:                cfg.Language, VoiceLang: cfg.VoiceLanguage,
 		System: cfg.SystemPrompt, History: append([]llm.Message(nil), c.history...), Tools: cfg.ToolSpecs,
 		EndOfTurn: c.clock.Now(), Temperature: cfg.Temperature, MaxTokens: cfg.MaxTokens,
 		MaxToolRounds: cfg.MaxToolRounds, ToolTimeout: cfg.ToolTimeout, ToolLines: cfg.ToolLines,
@@ -1242,7 +1243,7 @@ func (c *call) turnDeps(j *job, t pendingTurn, in turn.Input) turn.Deps {
 			ct.Ignored = tr.Text == "" || ignored
 			c.observe(ct)
 		},
-		OnSentence: j.note,
+		OnSentence: j.note, OnSentenceTiming: cfg.OnSentenceTiming,
 		OnToolCall: func(tc llm.ToolCall) {
 			if j.ctx.Err() == nil {
 				c.mu.Lock()

@@ -100,7 +100,19 @@ const (
 )
 
 // Deps are the providers a turn uses, and hooks that let a session follow it.
+// SentenceTiming reports when a piece of speech moves through the turn.
+// Each duration is measured from turn start. HasAudio and Played distinguish
+// a zero duration from an operation the sentence never reached.
+type SentenceTiming struct {
+	TurnID                                       string
+	Sequence                                     int
+	Ready, SynthesisStart, FirstAudio, FirstPlay time.Duration
+	HasAudio, Played                             bool
+}
 type Deps struct {
+	// OnSentenceTiming receives timings from the speaker goroutine, in order.
+	OnSentenceTiming func(SentenceTiming)
+
 	STT   stt.Transcriber
 	Model llm.Model
 	Voice tts.Voice
@@ -160,6 +172,10 @@ type Deps struct {
 
 // Input is everything a turn needs.
 type Input struct {
+	// CanSplitFirstClause allows an early comma boundary after this prefix
+	// (without the comma). A nil function uses the default splitting rules.
+	CanSplitFirstClause func(string) bool
+
 	Utterance []int16 // the caller's speech, 16 kHz
 	// Text, when set, is the caller's words, and Utterance is not
 	// transcribed.

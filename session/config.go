@@ -50,6 +50,11 @@ var DefaultAckPhrases = []string{
 
 // Config sets up a Session. STT, Model, Voice and Detector are required.
 type Config struct {
+	// CanSplitFirstClause selects early comma boundaries in streamed replies.
+	CanSplitFirstClause func(string) bool
+	// OnSentenceTiming observes synthesis and transport times for turn speech.
+	OnSentenceTiming func(turn.SentenceTiming)
+
 	STT   stt.Transcriber
 	Model llm.Model
 	Voice tts.Voice

@@ -226,7 +226,7 @@ func (r *run) round(req llm.Request, msgIdx, round int) (said string, calls []ll
 	if err != nil {
 		return "", nil, err
 	}
-	var sp splitter
+	sp := splitter{canSplitFirstClause: r.in.CanSplitFirstClause}
 	var text strings.Builder
 	fillerSaid := false
 	for ev := range ch {
