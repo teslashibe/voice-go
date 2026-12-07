@@ -18,7 +18,10 @@ import (
 
 // Transcript is the text of one utterance.
 type Transcript struct {
-	Text string
+	// RecoveryHint is an optional application label for an unintelligible or
+	// discarded utterance. It is never added to conversation history.
+	RecoveryHint string `json:"-"`
+	Text         string
 	// Language is the language the server says the speech was in, as it
 	// wrote it: OpenAI's verbose_json gives a name such as "english", other
 	// servers a code such as "en". It is empty when the answer did not say,

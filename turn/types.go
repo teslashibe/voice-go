@@ -136,6 +136,9 @@ type Deps struct {
 	// language, confidence and no-speech probability the transcriber gave.
 	// When Input.Text was set nothing was transcribed and only Text is set.
 	OnTranscribed func(tr stt.Transcript)
+	// FixedReply can return a short, tool-free response to a finalized
+	// utterance, including one that has no intelligible text.
+	FixedReply func(stt.Transcript) string
 	// OnSentence is called just before a sentence's mark is played.
 	OnSentence func(Sentence)
 	// OnToolCall is called as each tool request is sent.

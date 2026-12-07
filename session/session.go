@@ -139,6 +139,7 @@ const (
 )
 
 type utterance struct {
+	probeHint      string        // recovery already played for this still-open utterance
 	start, end     time.Duration // stream offsets
 	startAt, endAt time.Time
 	mode           uttMode
@@ -216,8 +217,14 @@ const (
 	timerPause
 	timerClosing
 	timerResume
+	timerLongSpeech
 	numTimers
 )
+
+type speechProbeDone struct {
+	utt *utterance
+	tr  stt.Transcript
+}
 
 type timerFired struct {
 	kind timerKind
@@ -262,15 +269,16 @@ type call struct {
 	rec      []int16
 	recStart time.Duration
 
-	utt        *utterance
-	sttPending int
-	job        *job
-	lastInterr bool
-	jobSeq     int
-	next       *pendingTurn
-	queued     []string
-	interject  []string
-	ijReq      *interjectReq
+	utt         *utterance
+	sttPending  int
+	firstPrefix *job
+	job         *job
+	lastInterr  bool
+	jobSeq      int
+	next        *pendingTurn
+	queued      []string
+	interject   []string
+	ijReq       *interjectReq
 
 	history     []llm.Message
 	pendingHist []turn.Result
@@ -359,6 +367,9 @@ func (c *call) run(ctx context.Context) (EndReason, error) {
 		c.startOpening()
 	case c.cfg.FirstMessage != "":
 		c.job = c.startLine(c.cfg.FirstMessage, EntryFirst, c.cfg.FirstMessageInterruptible)
+		if c.cfg.FirstMessageSuffix != nil {
+			c.firstPrefix = c.job
+		}
 	}
 	inbound, played, done := c.line.Inbound(), c.line.Played(), c.line.Done()
 	// LineGone closes the moment the line's Done does, even while the loop
@@ -666,6 +677,9 @@ func (c *call) onSpeechStart(at time.Duration) {
 		u.mode = uttOver
 	}
 	c.utt = u
+	if u.mode == uttQuiet && c.cfg.LongSpeechProbe != nil && c.cfg.LongSpeechAfter > 0 {
+		c.arm(timerLongSpeech, c.cfg.LongSpeechAfter)
+	}
 	c.activity = true
 	if !c.cfg.Idle.KeepCount {
 		c.idleCount = 0
@@ -1243,6 +1257,7 @@ func (c *call) turnDeps(j *job, t pendingTurn, in turn.Input) turn.Deps {
 			ct.Ignored = tr.Text == "" || ignored
 			c.observe(ct)
 		},
+		FixedReply: cfg.FixedReply,
 		OnSentence: j.note, OnSentenceTiming: cfg.OnSentenceTiming,
 		OnToolCall: func(tc llm.ToolCall) {
 			if j.ctx.Err() == nil {
@@ -1273,6 +1288,15 @@ func (c *call) turnDeps(j *job, t pendingTurn, in turn.Input) turn.Deps {
 		LineDuration:     cfg.Lines.Duration,
 		OtherAudio:       c.otherAudio,
 	}
+	if utt != nil && utt.probeHint != "" && cfg.FixedReply != nil {
+		previous := utt.probeHint
+		deps.FixedReply = func(tr stt.Transcript) string {
+			if tr.Text == "" && tr.RecoveryHint == previous {
+				return ""
+			}
+			return cfg.FixedReply(tr)
+		}
+	}
 	// Words into quiet are checked against IgnoreTexts and MinConfidence:
 	// a caller turn into silence, or what follows a barge-in (the agent has
 	// stopped by then).
@@ -1299,6 +1323,16 @@ func (c *call) commitHistory() {
 
 func (c *call) onEvent(e any) {
 	switch e := e.(type) {
+	case speechProbeDone:
+		if c.utt == e.utt && c.sttPending == 0 && !c.agentActive() && c.ending == "" && !c.held &&
+			e.tr.Text == "" && e.tr.RecoveryHint != "" && c.cfg.FixedReply != nil {
+			if text := c.cfg.FixedReply(e.tr); text != "" {
+				c.dropIdleGen()
+				c.job = c.startLine(text, EntryResume, true)
+				e.utt.mode = uttOver
+				e.utt.probeHint = e.tr.RecoveryHint
+			}
+		}
 	case jobDone:
 		c.onJobDone(e)
 	case sttDone:
@@ -1435,6 +1469,16 @@ func (c *call) onTranscript(d sttDone) {
 
 func (c *call) onTimer(k timerKind) {
 	switch k {
+	case timerLongSpeech:
+		u := c.utt
+		if u != nil && u.mode == uttQuiet && !c.agentActive() && c.ending == "" && !c.held && c.cfg.LongSpeechProbe != nil {
+			pcm := c.audioBetween(u.start-preroll, c.pos)
+			c.wg.Add(1)
+			go func() {
+				defer c.wg.Done()
+				c.send(speechProbeDone{u, c.cfg.LongSpeechProbe(c.ctx, pcm)})
+			}()
+		}
 	case timerIdle:
 		if c.quiet && !c.held && c.idleCount < c.cfg.Idle.Max {
 			c.startIdle()
@@ -1498,6 +1542,18 @@ func (c *call) end(reason EndReason, msg string) {
 // on the caller, starts queued turns, keeps the idle and silence timers, and
 // hangs up once a closing line has played.
 func (c *call) after() {
+	if prefix := c.firstPrefix; prefix != nil && c.job == nil && c.outstanding() == 0 {
+		c.firstPrefix = nil
+		heard := !prefix.cut && c.ending == "" && !c.held
+		for i := range prefix.sentences {
+			heard = heard && c.heard[fmt.Sprintf("%s.%d", prefix.name, i+1)]
+		}
+		if heard {
+			if suffix := c.cfg.FirstMessageSuffix(); suffix != "" {
+				c.job = c.startLine(suffix, EntryFirst, c.cfg.FirstMessageInterruptible)
+			}
+		}
+	}
 	if c.ijReq != nil && c.utt == nil && c.sttPending == 0 {
 		c.ijReq.reply <- c.interject
 		c.interject = nil
