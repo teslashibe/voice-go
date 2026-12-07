@@ -45,6 +45,7 @@ func Run(ctx context.Context, d Deps, in Input) (Result, error) {
 	msgs := make([]llm.Message, 0, len(in.History)+4)
 	msgs = append(msgs, llm.Message{Role: "system", Content: in.System})
 	msgs = append(msgs, in.History...)
+	var fixed string
 	if in.Opening {
 		if t := strings.TrimSpace(in.Text); t != "" {
 			msgs = append(msgs, llm.Message{Role: "user", Content: t})
@@ -74,19 +75,35 @@ func Run(ctx context.Context, d Deps, in Input) (Result, error) {
 		if d.OnTranscript != nil {
 			d.OnTranscript(r.res.Transcript)
 		}
-		if r.res.Transcript == "" || r.res.Ignored {
-			return r.res, ctx.Err() // nothing was said: no model call
+		if d.FixedReply != nil && !r.res.Ignored && ctx.Err() == nil {
+			fixed = strings.TrimSpace(d.FixedReply(tr))
 		}
-		user := llm.Message{Role: "user", Content: r.res.Transcript}
-		msgs = append(msgs, user)
-		r.res.Messages = append(r.res.Messages, user)
+		if r.res.Ignored || r.res.Transcript == "" && fixed == "" {
+			return r.res, ctx.Err()
+		}
+		if r.res.Transcript != "" {
+			user := llm.Message{Role: "user", Content: r.res.Transcript}
+			msgs = append(msgs, user)
+			r.res.Messages = append(r.res.Messages, user)
+		}
 	}
 
 	voiceLang := in.VoiceLang
 	if voiceLang == "" {
 		voiceLang = in.Lang
 	}
+	if fixed != "" && d.Lines != nil {
+		r.d.Voice = d.Lines
+	}
 	r.sp = newSpeaker(r, voiceLang)
+	if fixed != "" {
+		idx := len(r.res.Messages)
+		r.res.Messages = append(r.res.Messages, llm.Message{Role: "assistant", Content: fixed})
+		for _, s := range SplitSentences(fixed) {
+			r.say(s, KindReply, idx, -1, "")
+		}
+		return r.finish(nil, nil)
+	}
 
 	maxRounds := in.MaxToolRounds
 	if maxRounds <= 0 {
@@ -188,8 +205,12 @@ func Run(ctx context.Context, d Deps, in Input) (Result, error) {
 			fallback(FallbackEmpty)
 		}
 	}
-	r.sp.close()
+	return r.finish(kept, runErr)
+}
 
+func (r *run) finish(kept map[int]bool, runErr error) (Result, error) {
+	ctx := r.ctx
+	r.sp.close()
 	sp := r.sp
 	r.res.Sentences = sp.sentences
 	for i := range r.res.Sentences {

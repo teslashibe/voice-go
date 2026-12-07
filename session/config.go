@@ -109,6 +109,17 @@ type Config struct {
 	VoiceLanguage string // the voice's language; Language when empty
 
 	FirstMessage string
+	// FirstMessageSuffix chooses the closing words of a fixed welcome once
+	// all the prefix's playback marks have arrived.
+	FirstMessageSuffix func() string
+	// FixedReply is consulted for final caller turns, never speculative
+	// barge-in transcripts. Its responses use the normal interruptible path.
+	FixedReply func(stt.Transcript) string
+	// LongSpeechProbe inspects ongoing speech after LongSpeechAfter. Only a
+	// rejected partial with a RecoveryHint can elicit a FixedReply. A final
+	// turn, an intervening reply or a closed call invalidates the probe.
+	LongSpeechAfter time.Duration
+	LongSpeechProbe func(context.Context, []int16) stt.Transcript
 	// FirstMessageInterruptible lets the caller cut into the first message.
 	// When false, what the caller says meanwhile is answered after it.
 	FirstMessageInterruptible bool
