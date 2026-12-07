@@ -7,6 +7,7 @@ package session
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -730,7 +731,7 @@ func (c *call) maybeCheck(u *utterance) {
 	if c.pos-u.start < b.MinVoice || c.pos-u.lastCheck < b.MinVoice && u.lastCheck != u.start {
 		return
 	}
-	if b.MinWords == 0 { // voice alone interrupts
+	if c.bargeInMinWords() == 0 { // voice alone interrupts
 		c.bargeIn(u, "")
 		return
 	}
@@ -1436,6 +1437,21 @@ func (c *call) onTranscript(d sttDone) {
 	}
 	c.sttPending--
 	ct := callerTurn(d.text, d.tr, c.since(u.startAt), c.since(u.endAt))
+	if d.err == nil && d.text == "" && d.tr.RecoveryHint != "" && c.ending == "" && !c.held &&
+		(!c.agentActive() || c.interruptibleNow()) && c.cfg.FixedReply != nil &&
+		slices.Contains(c.cfg.BargeIn.FixedReplyHints, d.tr.RecoveryHint) {
+		if text := c.cfg.FixedReply(d.tr); text != "" {
+			ct.Ignored = true
+			c.observe(ct)
+			if c.agentActive() {
+				c.bargeIn(u, "")
+			}
+			c.resume = nil
+			c.dropIdleGen()
+			c.job = c.startLine(text, EntryResume, true)
+			return
+		}
+	}
 	switch {
 	case c.ending != "", d.err != nil, !c.meaningful(d.text):
 		ct.Ignored = true
@@ -1666,10 +1682,21 @@ func (c *call) meaningful(text string) bool {
 // backchannels nor an echo of the agent, to cut the agent off.
 func (c *call) qualifies(text string) bool {
 	ws := words(text)
+	if len(ws) == 0 {
+		return false
+	}
 	if c.hasInterruptPhrase(ws) {
 		return true
 	}
-	return len(ws) >= c.cfg.BargeIn.MinWords && !c.ackOnly(ws) && !c.echo(ws)
+	return len(ws) >= c.bargeInMinWords() && !c.ackOnly(ws) && !c.echo(ws)
+}
+
+func (c *call) bargeInMinWords() int {
+	minimum := c.cfg.BargeIn.MinWords
+	if c.cfg.BargeIn.RequireWords != nil && c.cfg.BargeIn.RequireWords() {
+		return max(1, minimum)
+	}
+	return minimum
 }
 
 func (c *call) hasInterruptPhrase(ws []string) bool {

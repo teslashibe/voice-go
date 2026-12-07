@@ -187,6 +187,14 @@ type BargeIn struct {
 	// InterruptPhrases or echo check). Set DefaultMinWords for v0.1's
 	// default of one word.
 	MinWords int
+	// RequireWords optionally requires at least one recognized word even when
+	// MinWords is zero. It is consulted on the session event loop for each
+	// partial and final check, so the caller can enable it only while needed.
+	RequireWords func() bool
+	// FixedReplyHints permits an empty final transcript with one of these
+	// application-approved hints to replace interruptible playback with
+	// Config.FixedReply. It never interrupts a protected first message.
+	FixedReplyHints []string
 	// AckPhrases are backchannels that never interrupt: speech made only of
 	// these is ignored while the agent talks. DefaultAckPhrases when nil.
 	AckPhrases []string
