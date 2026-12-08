@@ -1245,7 +1245,7 @@ func (c *call) turnDeps(j *job, t pendingTurn, in turn.Input) turn.Deps {
 	ignored := false
 	deps := turn.Deps{
 		STT: cfg.STT, Model: cfg.Model, Voice: cfg.Voice, Lines: cfg.Lines, Tools: cfg.Tools,
-		Play: c.player(j), Clock: c.clock, WaitFillers: c.picker,
+		Play: c.player(j), Clock: c.clock, WaitFillers: c.picker, ToolProgress: cfg.ToolProgress,
 		OnTranscribed: func(tr stt.Transcript) {
 			if t.reported {
 				return

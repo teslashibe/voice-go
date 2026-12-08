@@ -10,12 +10,16 @@ import (
 )
 
 type item struct {
-	ready time.Duration
-	text  string
-	kind  Kind
-	msg   int // assistant message index, -1 for fixed lines
-	round int // model round, -1 for fixed lines
-	tool  string
+	context     context.Context
+	canStart    func() bool
+	onDelivered func()
+	onDone      func()
+	ready       time.Duration
+	text        string
+	kind        Kind
+	msg         int // assistant message index, -1 for fixed lines
+	round       int // model round, -1 for fixed lines
+	tool        string
 }
 
 // speaker voices queued sentences in order on one goroutine and sends them
@@ -119,7 +123,13 @@ func (s *speaker) loop() {
 func samplesDur(n int64) time.Duration { return time.Duration(n) * time.Second / tts.SampleRate }
 
 func (s *speaker) speak(it item) {
+	if it.onDone != nil {
+		defer it.onDone()
+	}
 	ctx := s.r.ctx
+	if it.context != nil {
+		ctx = it.context
+	}
 	if ctx.Err() != nil {
 		return
 	}
@@ -161,6 +171,11 @@ func (s *speaker) speak(it item) {
 				cancel()
 				continue
 			}
+			if n == 0 && it.canStart != nil && !it.canStart() {
+				ok = false
+				cancel()
+				continue
+			}
 			now := s.r.clock.Now()
 			if n == 0 {
 				sen.Sent = now
@@ -175,6 +190,9 @@ func (s *speaker) speak(it item) {
 					cancel()
 					continue
 				}
+			}
+			if n == 0 && it.onDelivered != nil && d.Play != nil {
+				it.onDelivered()
 			}
 			if n == 0 && d.OnSentenceTiming != nil && d.Play != nil {
 				timing.FirstPlay = s.r.since()

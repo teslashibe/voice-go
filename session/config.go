@@ -150,6 +150,8 @@ type Config struct {
 	Filler string
 	// WaitFillers are said during long tool calls.
 	WaitFillers fillers.Config
+	// ToolProgress is an optional one-shot pending-tool line, separately gated from ordinary fillers.
+	ToolProgress func([]llm.ToolCall) *turn.ToolProgress
 	// Fallback is said when a turn would end with no audio, before the
 	// model is asked once more.
 	Fallback string
