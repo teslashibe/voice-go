@@ -109,7 +109,35 @@ type SentenceTiming struct {
 	Ready, SynthesisStart, FirstAudio, FirstPlay time.Duration
 	HasAudio, Played                             bool
 }
+
+// ToolProgressState identifies the local delivery stage of an optional progress line.
+type ToolProgressState int
+
+const (
+	// ProgressReserved means speech is queued or waiting for its first media write.
+	ProgressReserved ToolProgressState = iota
+	// ProgressDelivered means the first local media write succeeded; it is not a carrier acknowledgment.
+	ProgressDelivered
+	// ProgressAbandoned means a reserved line ended without a successful media write.
+	ProgressAbandoned
+)
+
+// ToolProgress optionally adds one progress line while a tool round is pending.
+// The scheduler waits for Quiet without agent audio. Ready must be concurrency-safe;
+// it can restrict eligible rounds or require an acknowledged start line. OnState
+// distinguishes a reserved line from a successful first local audio write, so
+// applications can share a progress budget with later response preparation.
+// A result suppresses queued/synthesizing progress. Audio already started may finish.
+type ToolProgress struct {
+	Text    string
+	Quiet   time.Duration
+	Ready   func() bool
+	OnState func(ToolProgressState)
+}
+
 type Deps struct {
+	ToolProgress func([]llm.ToolCall) *ToolProgress
+
 	// OnSentenceTiming receives timings from the speaker goroutine, in order.
 	OnSentenceTiming func(SentenceTiming)
 

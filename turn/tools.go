@@ -71,6 +71,8 @@ func (r *run) runTools(calls []llm.ToolCall, convo []llm.Message) []llm.Message 
 		batchCtx, batchCancel = context.WithCancelCause(context.WithoutCancel(r.ctx))
 	}
 	waitStart := r.clock.Now()
+	progress := newToolProgress(r, calls)
+	defer progress.stop()
 	for i, c := range calls {
 		lines := r.in.ToolLines[c.Function.Name]
 		timeout := lines.Timeout
@@ -184,6 +186,9 @@ func (r *run) runTools(calls []llm.ToolCall, convo []llm.Message) []llm.Message 
 	finish := func(i int, content string, err error, timedOut bool) {
 		answered[i] = true
 		remaining--
+		if remaining == 0 || err != nil || timedOut {
+			progress.stop()
+		}
 		c := calls[i]
 		lines := r.in.ToolLines[c.Function.Name]
 		if timedOut {
@@ -231,6 +236,8 @@ func (r *run) runTools(calls []llm.ToolCall, convo []llm.Message) []llm.Message 
 	saidDelayed := map[string]bool{}
 	for remaining > 0 {
 		select {
+		case <-progress.signal():
+			progress.fire()
 		case o := <-results:
 			if !answered[o.i] {
 				finish(o.i, o.content, o.err, false)
