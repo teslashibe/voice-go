@@ -92,6 +92,11 @@ func (k Key) GoString() string             { return k.String() }
 func (k Key) MarshalText() ([]byte, error) { return []byte(k.String()), nil }
 func (k Key) LogValue() slog.Value         { return slog.StringValue(k.String()) }
 
+// direct is the HTTP client used when none is given. It follows no
+// redirect: the key and a caller's audio or words go to the host they were
+// addressed to, and nowhere a response points.
+var direct = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
 // authorize puts the key on a request, the only place it goes.
 func authorize(h http.Header, k Key) { h.Set("Authorization", "Token "+string(k)) }
 
