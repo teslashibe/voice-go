@@ -91,6 +91,30 @@ type Config struct {
 	// DefaultStreamBackstop when zero. Keep it above the recognizer's own
 	// end-of-turn timeout.
 	StreamBackstop time.Duration
+	// EarlyEndOfTurn lets a turn begin on the streaming recognizer's early
+	// end of turn (stt.StreamEarlyEndOfTurn), before the caller is known to
+	// have finished. The first model request is sent at once to EarlyModel
+	// and its answer kept. Nothing else happens until the recognizer's
+	// final end of turn arrives with exactly the same transcript: STT and
+	// Model are not asked, the caller's words are not reported, nothing is
+	// spoken and no tool is called. Then the turn runs as any other, and
+	// its first answer is the one already asked for when Model reaches an
+	// llm.Prefetched with the same request.
+	//
+	// If the caller goes on (stt.StreamTurnResumed), the final transcript
+	// differs, the recognizer goes down, the silence rule ends the turn or
+	// the agent says something meanwhile, the early turn is cancelled and
+	// leaves nothing behind: no history, no speech, no tool call. It costs
+	// model requests that are thrown away.
+	//
+	// Off by default. It needs Streaming, a recognizer that reports early
+	// ends, and EarlyModel.
+	EarlyEndOfTurn bool
+	// EarlyModel is the model provider's own client, with none of the
+	// wrappers Model may carry: all an early turn touches before it is
+	// confirmed. Build Model as wrappers around llm.Prefetched{Base:
+	// EarlyModel} so the answer asked for early is used.
+	EarlyModel llm.Model
 
 	// Detector makes the call's voice activity detector (one per call).
 	Detector func() (vad.Detector, error)
@@ -220,6 +244,14 @@ type BargeIn struct {
 	// MinWords is zero. It is consulted on the session event loop for each
 	// partial and final check, so the caller can enable it only while needed.
 	RequireWords func() bool
+	// HoldPartialWords, when it returns true, keeps a streaming recognizer's
+	// partial words from interrupting. Speech over the agent is then checked
+	// through Config.STT, while it goes on and when it ends, exactly as
+	// without a streaming recognizer. It is for an application whose STT
+	// wrapper decides what may interrupt (background speech on a noisy
+	// line, say), which partial words would otherwise go around. It is
+	// consulted on the session event loop.
+	HoldPartialWords func() bool
 	// FixedReplyHints permits an empty final transcript with one of these
 	// application-approved hints to replace interruptible playback with
 	// Config.FixedReply. It never interrupts a protected first message.
@@ -380,6 +412,9 @@ func (c *Config) validate() error {
 		if d < 0 {
 			errs = append(errs, fmt.Errorf("%s is negative", name))
 		}
+	}
+	if c.EarlyEndOfTurn && (c.Streaming == nil || c.EarlyModel == nil) {
+		errs = append(errs, errors.New("EarlyEndOfTurn needs Streaming and EarlyModel"))
 	}
 	if c.MaxTokens < 0 || c.MaxToolRounds < 0 || c.BargeIn.MinWords < 0 || c.Idle.Max < 0 {
 		errs = append(errs, errors.New("MaxTokens, MaxToolRounds, BargeIn.MinWords and Idle.Max must not be negative"))

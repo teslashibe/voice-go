@@ -5,8 +5,21 @@ import (
 	"time"
 
 	"github.com/teslashibe/voice-go/stt"
+	"github.com/teslashibe/voice-go/turn"
 	"github.com/teslashibe/voice-go/vad"
 )
+
+// earlyTurn is a turn begun on the recognizer's early end of turn. The
+// model's provider has been asked, and nothing else happens until the final
+// end of turn confirms it or something withdraws it.
+type earlyTurn struct {
+	job  *job
+	mark *turn.Early
+	utt  *utterance
+	text string
+	at   time.Time
+	seq  int // the call's job count when it began: any job since makes it stale
+}
 
 // streamTail is how much audio a call with a streaming recognizer keeps
 // while nobody is speaking, for a turn the recognizer hears and the
@@ -68,6 +81,7 @@ func (c *call) onStream(e stt.StreamEvent) {
 	case stt.StreamDown:
 		st.up, st.open = false, false
 		c.observe(StreamState{At: c.since(c.clock.Now()), Err: e.Err, Final: e.Final})
+		c.withdrawEarly("down")
 		if u := c.utt; u != nil {
 			// The recognizer missed part of this turn: the silence rule ends
 			// it and STT transcribes all of it.
@@ -84,6 +98,14 @@ func (c *call) onStream(e stt.StreamEvent) {
 		}
 		if !st.open || st.turn != e.Turn {
 			st.open, st.turn, st.ended, st.turnStart = true, e.Turn, false, e.Start
+		}
+		switch e.Kind {
+		case stt.StreamEarlyEndOfTurn:
+			c.onEarlyEnd(e)
+		case stt.StreamTurnResumed:
+			c.withdrawEarly("resumed")
+		default:
+			c.streamBargeIn(e)
 		}
 	case stt.StreamEndOfTurn:
 		if !st.up || e.Turn < st.turn || e.Turn == st.turn && st.ended {
@@ -152,6 +174,28 @@ func (c *call) endByStream(u *utterance, e stt.StreamEvent) {
 	c.utt = nil
 	c.det.Reset()
 	tr := e.Transcript()
+	if et := c.early; et != nil {
+		c.early = nil
+		switch {
+		case et.utt != u || et.text != strings.TrimSpace(e.Text):
+			c.dropEarly(et, "changed")
+		case et.job.over.Load():
+			// The turn begun early is already over: it cannot be the one
+			// that answers. A fresh turn does.
+			c.dropEarly(et, "failed")
+		case c.ending != "" || c.held || u.bargedIn || u.mode != uttQuiet || c.agentActive() ||
+			c.next != nil || len(c.queued) > 0 || c.resume != nil || c.jobSeq != et.seq:
+			c.dropEarly(et, "busy")
+		default:
+			// The final end of turn has the early one's words exactly: the
+			// turn that was begun on them goes ahead.
+			u.early = true
+			c.job = et.job
+			c.observe(EarlyTurn{At: c.since(et.at), Text: et.text, Used: true, Lead: c.clock.Now().Sub(et.at)})
+			et.mark.Confirm(c.audioBetween(u.start-preroll, u.end))
+			return
+		}
+	}
 	pcm := c.audioBetween(u.start-preroll, u.end)
 	switch {
 	case c.ending != "":
@@ -167,11 +211,78 @@ func (c *call) stamp(ct *CallerTurn, u *utterance, final time.Time) {
 	if u == nil {
 		return
 	}
-	ct.EndedBy = u.endedBy
+	ct.EndedBy, ct.Early = u.endedBy, u.early
 	if !u.voiceAt.IsZero() && final.After(u.voiceAt) {
 		ct.FinalAfter = final.Sub(u.voiceAt)
 	}
 	if c.cfg.Streaming != nil && u.endedBy != TurnEndedByStream {
 		ct.Backup = true
 	}
+}
+
+// partialsHeld reports whether the application has asked that partial words
+// not interrupt for now.
+func (c *call) partialsHeld() bool {
+	hold := c.cfg.BargeIn.HoldPartialWords
+	return hold != nil && hold()
+}
+
+// streamBargeIn checks the recognizer's words so far against the
+// interruption rules while the caller is still talking over the agent.
+func (c *call) streamBargeIn(e stt.StreamEvent) {
+	u := c.utt
+	if u == nil || u.mode != uttOver || u.bargedIn || !c.streamFollows(u) || !c.canBargeIn() {
+		return
+	}
+	if c.pos-u.start < c.cfg.BargeIn.MinVoice {
+		return // the next partial, or the end of turn, checks again
+	}
+	if c.partialsHeld() {
+		return // checked through STT instead (maybeCheck, and at its end)
+	}
+	if text := strings.TrimSpace(e.Text); c.qualifies(text) {
+		c.bargeIn(u, text)
+	}
+}
+
+// onEarlyEnd begins a turn on the recognizer's early end of turn, which
+// waits for the final end of turn to confirm it.
+func (c *call) onEarlyEnd(e stt.StreamEvent) {
+	c.withdrawEarly("changed") // a second early end replaces the first
+	text := strings.TrimSpace(e.Text)
+	u := c.utt
+	if !c.cfg.EarlyEndOfTurn || c.cfg.EarlyModel == nil || text == "" || u == nil || !c.streamFollows(u) {
+		return
+	}
+	if u.mode != uttQuiet || u.bargedIn || c.agentActive() || c.ending != "" || c.held || c.job != nil ||
+		c.next != nil || len(c.queued) > 0 || c.sttPending > 0 || c.ijReq != nil || c.resume != nil {
+		return // only a plain turn into quiet is begun early
+	}
+	c.commitHistory()
+	j := c.newJob(EntryReply, true, true)
+	j.utt = u
+	tr := e.Transcript()
+	mark := turn.NewEarly()
+	j.ctx = turn.WithEarly(stt.WithStreamed(j.ctx, tr), mark)
+	c.early = &earlyTurn{job: j, mark: mark, utt: u, text: text, at: c.clock.Now(), seq: c.jobSeq}
+	in := c.turnInput(j)
+	in.Utterance = c.audioBetween(u.start-preroll, c.pos)
+	c.runTurn(j, c.turnDeps(j, pendingTurn{audio: in.Utterance, utt: u, streamed: &tr}, in), in)
+}
+
+// withdrawEarly cancels the early turn, if there is one.
+func (c *call) withdrawEarly(reason string) {
+	if et := c.early; et != nil {
+		c.early = nil
+		c.dropEarly(et, reason)
+	}
+}
+
+// dropEarly cancels an early turn before it was confirmed. Its turn has
+// asked nothing but the model's provider, and its result is dropped when it
+// comes.
+func (c *call) dropEarly(et *earlyTurn, reason string) {
+	et.job.withdrawn = true
+	et.job.cancel()
+	c.observe(EarlyTurn{At: c.since(et.at), Text: et.text, Reason: reason})
 }

@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -513,12 +514,594 @@ func (failSTT) Transcribe(context.Context, []int16, string) (stt.Transcript, err
 	return stt.Transcript{}, errors.New("the batch recognizer was asked directly")
 }
 
+// bookingTools counts the bookings a call made.
+type bookingTools struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (b *bookingTools) Call(_ context.Context, c llm.ToolCall) (string, error) {
+	b.mu.Lock()
+	b.calls = append(b.calls, c.Function.Arguments)
+	b.mu.Unlock()
+	return `{"booked":true}`, nil
+}
+
+func (b *bookingTools) count() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.calls)
+}
+
+var bookSpec = []llm.Tool{{Type: "function", Function: llm.ToolFunction{Name: "book_appointment"}}}
+
+// booker answers the caller's words with a booking call, and the booking's
+// result with a confirmation.
+func booker(_ int, req llm.Request) []llm.Event {
+	if last := req.Messages[len(req.Messages)-1]; last.Role == "tool" {
+		return text("You are booked.")
+	}
+	return []llm.Event{{ToolCalls: []llm.ToolCall{{ID: "c1", Type: "function",
+		Function: llm.FunctionCall{Name: "book_appointment", Arguments: `{"for":"` + req.Messages[len(req.Messages)-1].Content + `"}`}}}}}
+}
+
+// chainProbe is the application's side of a call: a recognizer wrapper and
+// a model wrapper, each counting how often it was entered.
+type chainProbe struct {
+	stt     stt.Transcriber
+	model   llm.Model
+	sttIn   atomic.Int32
+	modelIn atomic.Int32
+	clips   []int
+	mu      sync.Mutex
+}
+
+func (p *chainProbe) Transcribe(ctx context.Context, pcm []int16, lang string) (stt.Transcript, error) {
+	p.sttIn.Add(1)
+	p.mu.Lock()
+	p.clips = append(p.clips, len(pcm))
+	p.mu.Unlock()
+	return p.stt.Transcribe(ctx, pcm, lang)
+}
+
+func (p *chainProbe) Stream(ctx context.Context, req llm.Request) (<-chan llm.Event, error) {
+	p.modelIn.Add(1)
+	return p.model.Stream(ctx, req)
+}
+
+// newEarlyRig is a call with early ends of turn on: the fake model is the
+// provider, asked early as EarlyModel, and the call's own recognizer and
+// model chains go through a chainProbe.
+func newEarlyRig(t *testing.T) (*streamRig, *bookingTools, *chainProbe) {
+	return newEarlyRigWith(t, true)
+}
+
+func newEarlyRigWith(t *testing.T, streamedText bool) (*streamRig, *bookingTools, *chainProbe) {
+	r := newStreamRig(t, false, streamedText, booker)
+	book := &bookingTools{}
+	r.cfg.Tools, r.cfg.ToolSpecs = book, bookSpec
+	probe := &chainProbe{stt: r.cfg.STT, model: llm.Prefetched{Base: r.model}}
+	r.cfg.STT, r.cfg.Model, r.cfg.EarlyModel = probe, probe, r.model
+	r.cfg.EarlyEndOfTurn = true
+	return r, book, probe
+}
+
+func (r *rig) earlyTurns() []session.EarlyTurn {
+	var out []session.EarlyTurn
+	for _, e := range r.list() {
+		if x, ok := e.(session.EarlyTurn); ok {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+func (r *rig) toolCallEvents() int {
+	n := 0
+	for _, e := range r.list() {
+		if _, ok := e.(session.ToolCall); ok {
+			n++
+		}
+	}
+	return n
+}
+
+// TestWithdrawnEarlyTurnCannotBook is the proof for early ends of turn: the
+// model answered the early transcript with a booking, the caller went on,
+// and the booking never ran. Only the caller's finished turn booked.
+func TestWithdrawnEarlyTurnCannotBook(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, book, probe := newEarlyRig(t)
+		r.run()
+		synctest.Wait()
+		r.up()
+		r.say(lvlChange, time.Second)
+		r.ev(stt.StreamStartOfTurn, 0, "book me", 100*time.Millisecond, 400*time.Millisecond)
+		r.hush(150 * time.Millisecond)
+		r.ev(stt.StreamEarlyEndOfTurn, 0, "book me in for Tuesday", 100*time.Millisecond, 1150*time.Millisecond)
+		r.hush(100 * time.Millisecond)
+		// The provider was asked and has answered with a booking call.
+		// Nothing of that has reached the clinic, the line or the record,
+		// and nothing of the call's own chain has been entered.
+		if n := len(r.model.requests()); n != 1 {
+			t.Fatalf("%d model requests after the early end of turn", n)
+		}
+		quiet := func(when string) {
+			t.Helper()
+			if book.count() != 0 || r.voice.count() != 0 || len(r.line.Queued()) != 0 ||
+				len(r.callerTurns()) != 0 || r.toolCallEvents() != 0 || probe.sttIn.Load() != 0 || probe.modelIn.Load() != 0 {
+				t.Fatalf("%s: %d bookings, %d sentences rendered, %d played, %d caller turns, %d tool events, recognizer chain entered %d times, model chain %d",
+					when, book.count(), r.voice.count(), len(r.line.Queued()), len(r.callerTurns()), r.toolCallEvents(),
+					probe.sttIn.Load(), probe.modelIn.Load())
+			}
+		}
+		quiet("while the early turn waits")
+
+		r.ev(stt.StreamTurnResumed, 0, "book me in for Tuesday", 100*time.Millisecond, 1250*time.Millisecond)
+		r.say(lvlChange, 600*time.Millisecond)
+		r.hush(time.Second) // long enough for anything the cancelled turn still meant to do
+		quiet("after the caller went on")
+		early := r.earlyTurns()
+		if len(early) != 1 || early[0].Used || early[0].Reason != "resumed" || early[0].Text != "book me in for Tuesday" {
+			t.Fatalf("early turns %+v", early)
+		}
+
+		r.ev(stt.StreamEndOfTurn, 0, "book me in for Tuesday no wait Wednesday", 100*time.Millisecond, 2850*time.Millisecond)
+		r.waitFor("the booking", func() bool { return book.count() == 1 })
+		r.waitFor("the reply", func() bool { return len(r.line.Queued()) == 1 })
+		if book.calls[0] != `{"for":"book me in for Tuesday no wait Wednesday"}` {
+			t.Fatalf("booked %s", book.calls[0])
+		}
+		// The finished turn starts from a clean history: the withdrawn turn
+		// left no message behind.
+		reqs := r.model.requests()
+		if len(reqs) != 3 {
+			t.Fatalf("%d model requests", len(reqs))
+		}
+		var second []string
+		for _, m := range reqs[1].Messages {
+			second = append(second, m.Role+":"+m.Content)
+		}
+		if strings.Join(second, "|") != "system:You answer the phone for a small office.|user:book me in for Tuesday no wait Wednesday" {
+			t.Fatalf("the finished turn's request: %q", second)
+		}
+		turns := r.callerTurns()
+		if len(turns) != 1 || turns[0].Early || turns[0].Text != "book me in for Tuesday no wait Wednesday" {
+			t.Fatalf("caller turns %+v", turns)
+		}
+		r.hush(time.Second)
+		if book.count() != 1 || r.toolCallEvents() != 1 {
+			t.Fatalf("%d bookings, %d tool events", book.count(), r.toolCallEvents())
+		}
+		r.line.Close()
+		r.end()
+	})
+}
+
+func TestConfirmedEarlyTurnUsesTheHeldAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, book, probe := newEarlyRig(t)
+		r.run()
+		synctest.Wait()
+		r.up()
+		r.say(lvlChange, time.Second)
+		r.ev(stt.StreamStartOfTurn, 0, "book me", 100*time.Millisecond, 400*time.Millisecond)
+		r.hush(150 * time.Millisecond)
+		r.ev(stt.StreamEarlyEndOfTurn, 0, "book me in for Tuesday", 100*time.Millisecond, 1150*time.Millisecond)
+		r.hush(200 * time.Millisecond)
+		if len(r.model.requests()) != 1 || book.count() != 0 || r.voice.count() != 0 || len(r.callerTurns()) != 0 ||
+			probe.sttIn.Load() != 0 || probe.modelIn.Load() != 0 {
+			t.Fatalf("before the final end of turn: %d requests, %d bookings, %d sentences, %d caller turns, chain entered %d/%d",
+				len(r.model.requests()), book.count(), r.voice.count(), len(r.callerTurns()), probe.sttIn.Load(), probe.modelIn.Load())
+		}
+		r.ev(stt.StreamEndOfTurn, 0, "book me in for Tuesday", 100*time.Millisecond, 1350*time.Millisecond)
+		r.waitFor("the booking", func() bool { return book.count() == 1 })
+		r.waitFor("the reply", func() bool { return len(r.line.Queued()) == 1 })
+		// One request for the caller's words (the early one, reused) and one
+		// after the tool: the provider was not asked twice for the same
+		// turn, though the call's own chain was entered for both rounds.
+		if n := len(r.model.requests()); n != 2 {
+			t.Fatalf("%d model requests", n)
+		}
+		if probe.modelIn.Load() != 2 || probe.sttIn.Load() != 1 {
+			t.Fatalf("chain entered %d times for the model, %d for the recognizer", probe.modelIn.Load(), probe.sttIn.Load())
+		}
+		turns := r.callerTurns()
+		if len(turns) != 1 || !turns[0].Early || turns[0].EndedBy != session.TurnEndedByStream {
+			t.Fatalf("caller turns %+v", turns)
+		}
+		early := r.earlyTurns()
+		if len(early) != 1 || !early[0].Used || !near(early[0].Lead, 200*time.Millisecond, 40*time.Millisecond) {
+			t.Fatalf("early turns %+v", early)
+		}
+		r.hush(time.Second)
+		var tt *session.TurnTimings
+		for _, e := range r.list() {
+			if x, ok := e.(session.TurnTimings); ok {
+				tt = &x
+			}
+		}
+		if tt == nil || !near(tt.Timing.EarlyLead, 200*time.Millisecond, 40*time.Millisecond) {
+			t.Fatalf("turn timings %+v", tt)
+		}
+		r.line.Close()
+		r.end()
+	})
+}
+
+func TestEarlyTurnIsDroppedWhenTheFinalWordsDiffer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, book, _ := newEarlyRig(t)
+		r.run()
+		synctest.Wait()
+		r.up()
+		r.say(lvlChange, time.Second)
+		r.ev(stt.StreamStartOfTurn, 0, "book me", 100*time.Millisecond, 400*time.Millisecond)
+		r.hush(150 * time.Millisecond)
+		r.ev(stt.StreamEarlyEndOfTurn, 0, "book me in for Tuesday", 100*time.Millisecond, 1150*time.Millisecond)
+		r.hush(150 * time.Millisecond)
+		// No TurnResumed came, but the final words are not the early ones.
+		r.ev(stt.StreamEndOfTurn, 0, "book me in for Thursday", 100*time.Millisecond, 1300*time.Millisecond)
+		r.waitFor("the booking", func() bool { return book.count() == 1 })
+		r.hush(time.Second)
+		if book.count() != 1 || book.calls[0] != `{"for":"book me in for Thursday"}` {
+			t.Fatalf("bookings %q", book.calls)
+		}
+		early := r.earlyTurns()
+		if len(early) != 1 || early[0].Used || early[0].Reason != "changed" {
+			t.Fatalf("early turns %+v", early)
+		}
+		if turns := r.callerTurns(); len(turns) != 1 || turns[0].Early {
+			t.Fatalf("caller turns %+v", turns)
+		}
+		r.line.Close()
+		r.end()
+	})
+}
+
+func TestEarlyTurnIsDroppedWhenTheRecognizerGoesDown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, book, _ := newEarlyRig(t)
+		r.run()
+		synctest.Wait()
+		r.up()
+		r.say(lvlChange, time.Second)
+		r.ev(stt.StreamStartOfTurn, 0, "book me", 100*time.Millisecond, 400*time.Millisecond)
+		r.hush(150 * time.Millisecond)
+		r.ev(stt.StreamEarlyEndOfTurn, 0, "book me in for Tuesday", 100*time.Millisecond, 1150*time.Millisecond)
+		r.down(errors.New("socket dropped"))
+		r.hush(300 * time.Millisecond)
+		if book.count() != 0 || len(r.callerTurns()) != 0 {
+			t.Fatalf("%d bookings, %d caller turns from a turn nobody confirmed", book.count(), len(r.callerTurns()))
+		}
+		r.hush(400 * time.Millisecond) // the silence rule ends the turn; the batch recognizer has the words
+		r.waitFor("the booking", func() bool { return book.count() == 1 })
+		if book.calls[0] != `{"for":"`+phrases[lvlChange]+`"}` {
+			t.Fatalf("booked %s", book.calls[0])
+		}
+		if early := r.earlyTurns(); len(early) != 1 || early[0].Reason != "down" {
+			t.Fatalf("early turns %+v", early)
+		}
+		r.line.Close()
+		r.end()
+	})
+}
+
+func TestEarlyEndOfTurnDoesNothingUnlessEnabled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, book, _ := newEarlyRig(t)
+		r.cfg.EarlyEndOfTurn = false
+		r.run()
+		synctest.Wait()
+		r.up()
+		r.say(lvlChange, time.Second)
+		r.ev(stt.StreamStartOfTurn, 0, "book me", 100*time.Millisecond, 400*time.Millisecond)
+		r.hush(150 * time.Millisecond)
+		r.ev(stt.StreamEarlyEndOfTurn, 0, "book me in for Tuesday", 100*time.Millisecond, 1150*time.Millisecond)
+		r.hush(200 * time.Millisecond)
+		if n := len(r.model.requests()); n != 0 {
+			t.Fatalf("%d model requests on an early end of turn with the setting off", n)
+		}
+		r.ev(stt.StreamEndOfTurn, 0, "book me in for Tuesday", 100*time.Millisecond, 1350*time.Millisecond)
+		r.waitFor("the booking", func() bool { return book.count() == 1 })
+		if len(r.earlyTurns()) != 0 || r.callerTurns()[0].Early {
+			t.Fatal("an early turn was reported with the setting off")
+		}
+		r.line.Close()
+		r.end()
+	})
+}
+
+func TestPartialWordsInterruptWhileTheCallerIsStillTalking(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newStreamRig(t, true, true, func(i int, _ llm.Request) []llm.Event {
+			if i == 0 {
+				return text("One. Two. Three.")
+			}
+			return text("Okay, Tuesday it is.")
+		})
+		r.run()
+		synctest.Wait()
+		r.up()
+		r.say(lvlChange, time.Second)
+		r.ev(stt.StreamStartOfTurn, 0, "I need", 100*time.Millisecond, 400*time.Millisecond)
+		r.hush(200 * time.Millisecond)
+		r.ev(stt.StreamEndOfTurn, 0, "I need to change my appointment", 100*time.Millisecond, 1200*time.Millisecond)
+		r.waitFor("three sentences queued", func() bool { return len(r.line.Queued()) == 3 })
+		r.line.Ack(r.line.Queued()[0])
+		asked := r.stt.calls.Load()
+
+		// The caller starts talking over the agent and keeps going.
+		began := r.clock.Now()
+		r.say(lvlTuesday, 200*time.Millisecond)
+		now := r.clock.Now().Sub(r.start)
+		r.ev(stt.StreamStartOfTurn, 1, "mm-hmm", now-150*time.Millisecond, now)
+		r.say(lvlTuesday, 300*time.Millisecond)
+		now = r.clock.Now().Sub(r.start)
+		r.ev(stt.StreamPartial, 1, "mm-hmm", now-450*time.Millisecond, now) // a backchannel so far: the agent talks on
+		if n := len(r.line.Clears()); n != 0 {
+			t.Fatalf("a backchannel cleared the line %d times", n)
+		}
+		r.say(lvlTuesday, 200*time.Millisecond)
+		now = r.clock.Now().Sub(r.start)
+		r.ev(stt.StreamPartial, 1, "mm-hmm no wait it is", now-650*time.Millisecond, now)
+		// Cut at once, mid-speech: no silence was needed and no batch check.
+		if n := len(r.line.Clears()); n != 1 {
+			t.Fatalf("%d clears after words that interrupt", n)
+		}
+		if d := r.clock.Now().Sub(began); d > 750*time.Millisecond {
+			t.Fatalf("the interruption took %s", d)
+		}
+		if n := r.stt.calls.Load() - asked; n != 0 {
+			t.Fatalf("the batch recognizer was asked %d times about the interruption", n)
+		}
+		var bi *session.BargedIn
+		for _, e := range r.list() {
+			if b, ok := e.(session.BargedIn); ok {
+				bi = &b
+			}
+		}
+		if bi == nil || bi.Text != "mm-hmm no wait it is" {
+			t.Fatalf("barge-in %+v", bi)
+		}
+		r.say(lvlTuesday, 300*time.Millisecond)
+		r.hush(200 * time.Millisecond)
+		now = r.clock.Now().Sub(r.start)
+		r.ev(stt.StreamEndOfTurn, 1, "mm-hmm no wait it is for Tuesday", now-1150*time.Millisecond, now)
+		r.waitFor("second model call", func() bool { return len(r.model.requests()) == 2 })
+		if got := r.userTexts()[1]; got != "mm-hmm no wait it is for Tuesday" {
+			t.Fatalf("second turn %q", got)
+		}
+		r.line.Close()
+		r.end()
+	})
+}
+
+// screenSTT stands for an application's wrapper that decides what may
+// interrupt: while drop is set it hears nothing in what it is given.
+type screenSTT struct {
+	base stt.Transcriber
+	drop *atomic.Bool
+}
+
+func (s screenSTT) Transcribe(ctx context.Context, pcm []int16, lang string) (stt.Transcript, error) {
+	tr, err := s.base.Transcribe(ctx, pcm, lang)
+	if err != nil || s.drop.Load() {
+		return stt.Transcript{}, err
+	}
+	return tr, nil
+}
+
+// With HoldPartialWords the recognizer's partial words do not interrupt.
+// Speech over the agent is checked through Config.STT, while it goes on and
+// when it ends, as without a streaming recognizer, so an application's
+// screen there still decides: what it drops interrupts nothing, and what it
+// passes interrupts by the words STT gave.
+func TestHeldPartialWordsLeaveTheInterruptionToSTT(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newStreamRig(t, true, true, func(i int, _ llm.Request) []llm.Event {
+			if i == 0 {
+				return text("One. Two. Three.")
+			}
+			return text("Okay, Tuesday it is.")
+		})
+		var background atomic.Bool
+		r.cfg.STT = screenSTT{base: r.cfg.STT, drop: &background}
+		r.cfg.BargeIn.HoldPartialWords = func() bool { return true }
+		r.run()
+		synctest.Wait()
+		r.up()
+		r.say(lvlChange, time.Second)
+		r.ev(stt.StreamStartOfTurn, 0, "I need", 100*time.Millisecond, 400*time.Millisecond)
+		r.hush(200 * time.Millisecond)
+		r.ev(stt.StreamEndOfTurn, 0, "I need to change my appointment", 100*time.Millisecond, 1200*time.Millisecond)
+		r.waitFor("three sentences queued", func() bool { return len(r.line.Queued()) == 3 })
+		r.line.Ack(r.line.Queued()[0])
+
+		// over has a voice talk over the agent. The recognizer reports words
+		// that would interrupt while it is still talking, and then its end.
+		over := func(turn int) {
+			r.say(lvlTuesday, 200*time.Millisecond)
+			now := r.clock.Now().Sub(r.start)
+			r.ev(stt.StreamStartOfTurn, turn, "stop", now-150*time.Millisecond, now)
+			r.say(lvlTuesday, 300*time.Millisecond)
+			now = r.clock.Now().Sub(r.start)
+			r.ev(stt.StreamPartial, turn, "stop please stop", now-450*time.Millisecond, now)
+			r.say(lvlTuesday, 200*time.Millisecond)
+			now = r.clock.Now().Sub(r.start)
+			r.ev(stt.StreamPartial, turn, "stop please stop talking", now-650*time.Millisecond, now)
+			r.hush(200 * time.Millisecond)
+			now = r.clock.Now().Sub(r.start)
+			r.ev(stt.StreamEndOfTurn, turn, "stop please stop talking now", now-850*time.Millisecond, now)
+			synctest.Wait()
+		}
+
+		// The screen hears background speech in it: the agent talks on,
+		// whatever the partial words were.
+		background.Store(true)
+		asked := r.stt.calls.Load()
+		over(1)
+		if n := len(r.line.Clears()); n != 0 {
+			t.Fatalf("speech the screen dropped cleared the line %d times", n)
+		}
+		if n := len(r.model.requests()); n != 1 {
+			t.Fatalf("%d model calls: the dropped speech was answered", n)
+		}
+		if r.stt.calls.Load() == asked {
+			t.Fatal("the speech was not checked through STT while partial words were held")
+		}
+
+		// The screen passes the caller: the agent is cut, by the words STT
+		// gave for the audio and not by the recognizer's partial words.
+		background.Store(false)
+		over(2)
+		r.waitFor("the interruption", func() bool { return len(r.line.Clears()) == 1 })
+		var bi *session.BargedIn
+		for _, e := range r.list() {
+			if b, ok := e.(session.BargedIn); ok {
+				bi = &b
+			}
+		}
+		if bi == nil || bi.Text != "no wait it is for Tuesday" {
+			t.Fatalf("barge-in %+v", bi)
+		}
+		r.waitFor("second model call", func() bool { return len(r.model.requests()) == 2 })
+		r.line.Close()
+		r.end()
+	})
+}
+
+func TestInterruptionsFallBackToBatchChecksWhileTheRecognizerIsDown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newStreamRig(t, true, true, func(i int, _ llm.Request) []llm.Event {
+			if i == 0 {
+				return text("One. Two. Three.")
+			}
+			return text("Okay, Tuesday it is.")
+		})
+		r.run()
+		synctest.Wait()
+		r.up()
+		r.say(lvlChange, time.Second)
+		r.ev(stt.StreamStartOfTurn, 0, "I need", 100*time.Millisecond, 400*time.Millisecond)
+		r.hush(200 * time.Millisecond)
+		r.ev(stt.StreamEndOfTurn, 0, "I need to change my appointment", 100*time.Millisecond, 1200*time.Millisecond)
+		r.waitFor("three sentences queued", func() bool { return len(r.line.Queued()) == 3 })
+		r.line.Ack(r.line.Queued()[0])
+		r.down(errors.New("socket dropped"))
+		r.say(lvlTuesday, 600*time.Millisecond)
+		// Today's rule: the growing clip is transcribed after MinVoice.
+		r.waitFor("clear", func() bool { return len(r.line.Clears()) == 1 })
+		if r.stt.calls.Load() == 0 {
+			t.Fatal("the batch recognizer was not asked")
+		}
+		r.line.Close()
+		r.end()
+	})
+}
+
+// Without stt.Streamed in the chain the stream only decides when the turn
+// ends: a confirmed early turn then has the batch recognizer transcribe the
+// caller's whole turn, not the clip cut at the early end, and the answer
+// asked for early (to other words) is not used.
+func TestConfirmedEarlyTurnWithoutStreamedTranscribesTheWholeTurn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, book, probe := newEarlyRigWith(t, false)
+		r.run()
+		synctest.Wait()
+		r.up()
+		r.say(lvlChange, time.Second)
+		r.ev(stt.StreamStartOfTurn, 0, "book me", 100*time.Millisecond, 400*time.Millisecond)
+		r.hush(150 * time.Millisecond)
+		r.ev(stt.StreamEarlyEndOfTurn, 0, "book me in for Tuesday", 100*time.Millisecond, 1150*time.Millisecond)
+		r.hush(400 * time.Millisecond)
+		if book.count() != 0 || len(r.callerTurns()) != 0 || probe.sttIn.Load() != 0 {
+			t.Fatalf("%d bookings, %d caller turns, recognizer asked %d times before the final end of turn",
+				book.count(), len(r.callerTurns()), probe.sttIn.Load())
+		}
+		r.ev(stt.StreamEndOfTurn, 0, "book me in for Tuesday", 100*time.Millisecond, 1550*time.Millisecond)
+		r.waitFor("the booking", func() bool { return book.count() == 1 })
+		r.hush(time.Second)
+		if book.count() != 1 || book.calls[0] != `{"for":"`+phrases[lvlChange]+`"}` {
+			t.Fatalf("bookings %q", book.calls)
+		}
+		// The clip is the whole turn up to the final end of turn (1.55 s, to
+		// within a frame), not the 1.15 s there were at the early end.
+		probe.mu.Lock()
+		clips := append([]int(nil), probe.clips...)
+		probe.mu.Unlock()
+		if len(clips) != 1 || clips[0] < 16000*150/100 {
+			t.Fatalf("clips of %v samples", clips)
+		}
+		// Three provider requests: the early one (given up: other words),
+		// the turn's own, and the one after the tool.
+		if n := len(r.model.requests()); n != 3 {
+			t.Fatalf("%d model requests", n)
+		}
+		if early := r.earlyTurns(); len(early) != 1 || !early[0].Used {
+			t.Fatalf("early turns %+v", early)
+		}
+		for _, tt := range r.turnTimings() {
+			if tt.Timing.EarlyLead != 0 {
+				t.Fatalf("an answer asked for other words was used: %+v", tt)
+			}
+		}
+		r.line.Close()
+		r.end()
+	})
+}
+
+func TestEarlyEndOfTurnNeedsARecognizerAndAnEarlyModel(t *testing.T) {
+	r := newRig(t, false, func(int, llm.Request) []llm.Event { return text("Sure.") })
+	r.cfg.EarlyEndOfTurn = true
+	if _, err := session.New(r.cfg); err == nil || !strings.Contains(err.Error(), "EarlyEndOfTurn") {
+		t.Fatalf("err %v", err)
+	}
+	r.cfg.Streaming, r.cfg.EarlyModel = &scriptStreamer{}, r.model
+	if _, err := session.New(r.cfg); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A line the agent says between the early end of turn and the final one
+// makes the early turn stale: it was written without that line.
+func TestEarlyTurnIsDroppedWhenTheAgentSpokeMeanwhile(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, book, _ := newEarlyRig(t)
+		cl := r.startCall()
+		synctest.Wait()
+		r.up()
+		r.say(lvlChange, time.Second)
+		r.ev(stt.StreamStartOfTurn, 0, "book me", 100*time.Millisecond, 400*time.Millisecond)
+		r.hush(150 * time.Millisecond)
+		r.ev(stt.StreamEarlyEndOfTurn, 0, "book me in for Tuesday", 100*time.Millisecond, 1150*time.Millisecond)
+		done := r.sayAsync(cl, "Your clinician is running late.", session.SayOptions{})
+		synctest.Wait()
+		r.hush(100 * time.Millisecond)
+		r.ev(stt.StreamEndOfTurn, 0, "book me in for Tuesday", 100*time.Millisecond, 1350*time.Millisecond)
+		r.hush(3 * time.Second)
+		<-done
+		early := r.earlyTurns()
+		if len(early) != 1 || early[0].Used || early[0].Reason != "busy" {
+			t.Fatalf("early turns %+v", early)
+		}
+		r.waitFor("the booking", func() bool { return book.count() == 1 })
+		if book.count() != 1 {
+			t.Fatalf("%d bookings", book.count())
+		}
+		r.line.Close()
+		r.end()
+	})
+}
+
 // A turn that Config.EndOfTurnCheck ended is answered once: the
 // recognizer's own end of turn for the same words, arriving late, starts
-// no second turn.
+// no second turn and books nothing a second time.
 func TestATurnEndedByTheCheckIsNotAnsweredAgainByTheRecognizer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		r := newStreamRig(t, false, true, answer(""))
+		r := newStreamRig(t, false, true, booker)
+		book := &bookingTools{}
+		r.cfg.Tools, r.cfg.ToolSpecs = book, bookSpec
 		r.cfg.EndOfTurnCheck = func(context.Context, session.TurnCheck) session.TurnDecision {
 			return session.TurnEndNow
 		}
@@ -527,13 +1110,15 @@ func TestATurnEndedByTheCheckIsNotAnsweredAgainByTheRecognizer(t *testing.T) {
 		r.up()
 		r.say(lvlChange, 600*time.Millisecond)
 		r.hush(300 * time.Millisecond) // the check is asked at the pause; no recognizer turn is open yet
-		r.waitFor("the reply", func() bool { return len(r.model.requests()) == 1 })
+		r.waitFor("the booking", func() bool { return book.count() == 1 })
 		r.ev(stt.StreamStartOfTurn, 0, "I need", 100*time.Millisecond, 900*time.Millisecond)
 		r.hush(200 * time.Millisecond)
 		r.ev(stt.StreamEndOfTurn, 0, phrases[lvlChange], 100*time.Millisecond, 1100*time.Millisecond)
 		r.hush(4 * time.Second)
-		if len(r.callerTurns()) != 1 || len(r.model.requests()) != 1 {
-			t.Fatalf("%d caller turns, model asked about %q for one thing said", len(r.callerTurns()), r.userTexts())
+		// One turn: the caller's words, then the booking's result.
+		if book.count() != 1 || len(r.callerTurns()) != 1 || len(r.model.requests()) != 2 {
+			t.Fatalf("%d bookings, %d caller turns, model asked about %q for one thing said",
+				book.count(), len(r.callerTurns()), r.userTexts())
 		}
 		for _, e := range r.list() {
 			if _, ok := e.(session.BargedIn); ok {
@@ -624,5 +1209,69 @@ func TestALateWordAboutAnEndedTurnIsIgnored(t *testing.T) {
 		}
 		r.line.Close()
 		r.end()
+	})
+}
+
+// Putting the call on hold withdraws a turn begun early: the answer asked
+// for before the hold is not the one given after it. The final end of turn
+// after the hold starts an ordinary turn.
+func TestHoldWithdrawsATurnBegunEarly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, book, probe := newEarlyRig(t)
+		cl := r.startCall()
+		synctest.Wait()
+		r.up()
+		r.say(lvlChange, time.Second)
+		r.ev(stt.StreamStartOfTurn, 0, "book me", 100*time.Millisecond, 400*time.Millisecond)
+		r.hush(150 * time.Millisecond)
+		r.ev(stt.StreamEarlyEndOfTurn, 0, "book me in for Tuesday", 100*time.Millisecond, 1150*time.Millisecond)
+		if err := cl.Hold(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if early := r.earlyTurns(); len(early) != 1 || early[0].Used || early[0].Reason != "held" {
+			t.Fatalf("early turns after the hold %+v", early)
+		}
+		if book.count() != 0 || probe.sttIn.Load() != 0 || probe.modelIn.Load() != 0 {
+			t.Fatalf("the withdrawn turn reached the application: %d bookings, recognizer %d, model %d",
+				book.count(), probe.sttIn.Load(), probe.modelIn.Load())
+		}
+		if err := cl.Resume(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		r.hush(100 * time.Millisecond)
+		r.ev(stt.StreamEndOfTurn, 0, "book me in for Tuesday", 100*time.Millisecond, 1350*time.Millisecond)
+		r.hush(2 * time.Second)
+		if early := r.earlyTurns(); len(early) != 1 {
+			t.Fatalf("early turns %+v", early)
+		}
+		if book.count() != 1 || len(r.callerTurns()) != 1 || r.callerTurns()[0].Early {
+			t.Fatalf("%d bookings, caller turns %+v", book.count(), r.callerTurns())
+		}
+		r.line.Close()
+		r.end()
+	})
+}
+
+// A call that ends while a turn begun early is waiting reports it withdrawn.
+func TestACallThatEndsWithdrawsATurnBegunEarly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, book, _ := newEarlyRig(t)
+		r.run()
+		synctest.Wait()
+		r.up()
+		r.say(lvlChange, time.Second)
+		r.ev(stt.StreamStartOfTurn, 0, "book me", 100*time.Millisecond, 400*time.Millisecond)
+		r.hush(150 * time.Millisecond)
+		r.ev(stt.StreamEarlyEndOfTurn, 0, "book me in for Tuesday", 100*time.Millisecond, 1150*time.Millisecond)
+		synctest.Wait()
+		r.line.Close()
+		r.end()
+		if early := r.earlyTurns(); len(early) != 1 || early[0].Used || early[0].Reason != "ended" {
+			t.Fatalf("early turns %+v", early)
+		}
+		if book.count() != 0 {
+			t.Fatalf("%d bookings", book.count())
+		}
 	})
 }
