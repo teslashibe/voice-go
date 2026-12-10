@@ -119,6 +119,10 @@ type job struct {
 	sayErr        error
 	sayTimer      turn.Timer // ends the wait for a Say job's marks
 	playEnd       time.Time  // when the job's audio queued so far should finish playing (guarded by call.mu)
+	withdrawn     bool       // an early turn that was cancelled before it was confirmed: its result is dropped
+	// over is set when a turn job's turn.Run has returned, before the loop
+	// hears of it: an early turn that is over cannot be confirmed.
+	over atomic.Bool
 
 	mu    sync.Mutex
 	notes map[string]turn.Sentence
@@ -154,13 +158,19 @@ type utterance struct {
 	awaitCheck     bool          // pausing until that check answers (or EndOfTurnWait)
 	keepAt         time.Duration // EndOfTurnCheck said keep listening at the pause after this speech end
 	keep           bool
+	noStream       bool      // the streaming recognizer did not hear this turn from its start: the silence rule ends it
+	streamWait     bool      // the silence rule fired and waits on the recognizer's end of turn (with pausing)
+	endedBy        string    // what ended the turn, for CallerTurn.EndedBy
+	voiceAt        time.Time // when the caller's speech ended, zero when unknown
+	early          bool      // its reply was begun on an early end of turn
 }
 
 type pendingTurn struct {
 	audio    []int16
 	text     string
 	utt      *utterance
-	reported bool // the caller's words were already reported
+	reported bool            // the caller's words were already reported
+	streamed *stt.Transcript // the streaming recognizer's final transcript for audio
 }
 
 type jobDone struct {
@@ -176,6 +186,7 @@ type sttDone struct {
 	text  string
 	tr    stt.Transcript
 	err   error
+	at    time.Time // when the transcript was in hand
 }
 
 type checkDone struct {
@@ -261,6 +272,9 @@ type call struct {
 	goneOnce     sync.Once
 
 	// Everything below belongs to the loop goroutine.
+	stream   stt.Stream  // the streaming recognizer's stream, nil without one
+	st       streamState // what it last said
+	early    *earlyTurn  // a turn begun on an early end of turn, not yet confirmed
 	det      vad.Detector
 	detErr   error
 	ep       *vad.Endpointer
@@ -357,6 +371,7 @@ func (c *call) disarm(k timerKind) {
 
 func (c *call) run(ctx context.Context) (EndReason, error) {
 	c.start = c.clock.Now()
+	c.openStream()
 	if c.cfg.MaxDuration > 0 {
 		c.arm(timerMax, c.cfg.MaxDuration)
 	}
@@ -415,6 +430,9 @@ func (c *call) run(ctx context.Context) (EndReason, error) {
 	c.dropIdleGen()
 	c.cancel()
 	close(c.quit)
+	if c.stream != nil {
+		_ = c.stream.Close() // tells the recognizer the audio is over; its events then end
+	}
 	c.wg.Wait()
 	close(watchStop)
 	<-watchDone
@@ -444,6 +462,7 @@ func (c *call) finish(r EndReason, err error) {
 		return
 	}
 	c.finished = true
+	c.withdrawEarly("ended")
 	c.reason = r
 	if c.ending != "" && r == EndLineClosed {
 		c.reason = c.ending // the call was already ending; the caller hung up first
@@ -482,6 +501,9 @@ func (c *call) prefill() {
 // ---- audio in ----
 
 func (c *call) onInbound(pcm []int16) {
+	if c.stream != nil {
+		_ = c.stream.Write(pcm) // the line's own audio, before any resampling
+	}
 	c.frame = append(c.frame, c.in.push(pcm)...)
 	n := 0
 	for len(c.frame)-n >= vad.FrameSamples {
@@ -555,7 +577,7 @@ func (c *call) trackVoice(prob float32) {
 // once per pause.
 func (c *call) maybeAskEndOfTurn(u *utterance) {
 	hook := c.cfg.EndOfTurnCheck
-	if hook == nil || u.mode != uttQuiet || u.bargedIn || c.agentActive() || c.ending != "" {
+	if hook == nil || u.mode != uttQuiet || u.bargedIn || c.agentActive() || c.ending != "" || c.streamFollows(u) {
 		return
 	}
 	at := c.lastVoice
@@ -616,6 +638,7 @@ func (c *call) onCheck(d checkDone) {
 		c.epBase = c.pos
 		c.speaking.Store(false)
 		u.end, u.endAt = c.pos, c.clock.Now()
+		u.endedBy, u.voiceAt = TurnEndedByCheck, c.clockAt(d.at)
 		c.endChecked(u, d)
 	case TurnKeepListening:
 		u.keep, u.keepAt = true, d.at
@@ -631,7 +654,15 @@ func (c *call) endChecked(u *utterance, d checkDone) {
 	}
 	c.utt = nil
 	c.det.Reset()
+	if c.stream != nil {
+		// As in finishUtterance: this audio is answered here, whatever the
+		// recognizer says about it later, and a turn begun early on it is
+		// not the one that answers.
+		c.st.batchUntil = max(c.st.batchUntil, u.end)
+		c.withdrawEarly("silence")
+	}
 	ct := callerTurn(d.text, d.tr, c.since(u.startAt), c.since(u.endAt))
+	c.stamp(&ct, u, c.clock.Now())
 	if c.ignoredText(d.text, d.tr.Confidence) {
 		ct.Ignored = true
 		c.observe(ct)
@@ -643,6 +674,14 @@ func (c *call) endChecked(u *utterance, d checkDone) {
 
 func (c *call) trimRec() {
 	keepFrom := c.pos - preroll
+	if c.stream != nil {
+		// The recognizer can report a turn the detector never heard; keep
+		// enough audio for one.
+		keepFrom = c.pos - streamTail
+		if c.st.open {
+			keepFrom = max(min(keepFrom, c.st.turnStart-preroll), c.pos-maxUtterance)
+		}
+	}
 	if c.utt != nil {
 		keepFrom = max(c.utt.start-preroll, c.pos-maxUtterance)
 	}
@@ -665,15 +704,19 @@ func (c *call) audioBetween(a, b time.Duration) []int16 {
 
 func (c *call) onSpeechStart(at time.Duration) {
 	if u := c.utt; u != nil {
-		if u.pausing { // the caller went on after a pause the hook called unfinished
+		if u.pausing { // the caller went on after a pause the hook, or the recognizer, called unfinished
 			u.pausing = false
 			u.awaitCheck = false
+			u.streamWait = false
 			c.disarm(timerPause)
 		}
 		return
 	}
 	c.dropIdleGen() // the caller spoke first: no idle line now
 	u := &utterance{start: at, startAt: c.clockAt(at), lastCheck: at}
+	// The recognizer must have been up since before the speech began to
+	// have heard all of it.
+	u.noStream = c.cfg.Streaming != nil && (!c.st.up || c.st.upAt > at)
 	if c.agentActive() {
 		u.mode = uttOver
 	}
@@ -693,6 +736,15 @@ func (c *call) onTurnEnd(ev vad.Event) {
 		return
 	}
 	u.end, u.endAt = ev.At, c.clockAt(ev.At)
+	u.endedBy, u.voiceAt = TurnEndedBySilence, c.clockAt(ev.SpeechEnd)
+	if c.ending == "" && c.streamFollows(u) {
+		// The recognizer is following this turn and has not called it over:
+		// it decides, and the silence rule waits as the backstop.
+		u.pausing, u.streamWait = true, true
+		c.arm(timerPause, c.cfg.StreamBackstop-(ev.At-ev.SpeechEnd))
+		u.pauseGen = c.timerGen[timerPause]
+		return
+	}
 	if !u.bargedIn && u.mode == uttQuiet && !c.agentActive() && c.ending == "" {
 		keep := u.keep && u.keepAt == c.lastVoice
 		// A check still out for this pause gets until EndOfTurnWait to answer.
@@ -711,6 +763,15 @@ func (c *call) onTurnEnd(ev vad.Event) {
 func (c *call) finishUtterance(u *utterance) {
 	c.utt = nil
 	c.det.Reset() // the next caller turn starts with fresh detector state
+	if u.pausing {
+		u.pausing, u.streamWait, u.awaitCheck = false, false, false
+		c.disarm(timerPause)
+	}
+	if c.stream != nil {
+		// Whatever the recognizer says later about this audio was answered here.
+		c.st.batchUntil = max(c.st.batchUntil, u.end)
+		c.withdrawEarly("silence")
+	}
 	pcm := c.audioBetween(u.start-preroll, u.end)
 	switch {
 	case c.ending != "":
@@ -735,20 +796,33 @@ func (c *call) maybeCheck(u *utterance) {
 		c.bargeIn(u, "")
 		return
 	}
+	if c.streamFollows(u) && !c.partialsHeld() {
+		return // the recognizer's partial words decide, as they arrive (streamBargeIn)
+	}
 	u.checking = true
 	u.lastCheck = c.pos
 	c.transcribe(u, c.audioBetween(u.start-preroll, c.pos), false)
 }
 
 func (c *call) transcribe(u *utterance, pcm []int16, final bool) {
+	c.transcribeWith(u, pcm, final, nil)
+}
+
+// transcribeWith is transcribe for audio the streaming recognizer may
+// already have given a final transcript for.
+func (c *call) transcribeWith(u *utterance, pcm []int16, final bool, streamed *stt.Transcript) {
 	if final {
 		c.sttPending++
+	}
+	ctx := c.ctx
+	if streamed != nil {
+		ctx = stt.WithStreamed(ctx, *streamed)
 	}
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		tr, err := c.cfg.STT.Transcribe(c.ctx, pcm, c.cfg.Language)
-		c.send(sttDone{utt: u, final: final, text: strings.TrimSpace(tr.Text), tr: tr, err: err})
+		tr, err := c.cfg.STT.Transcribe(ctx, pcm, c.cfg.Language)
+		c.send(sttDone{utt: u, final: final, text: strings.TrimSpace(tr.Text), tr: tr, err: err, at: c.clock.Now()})
 	}()
 }
 
@@ -1202,6 +1276,9 @@ func (c *call) startTurn(t pendingTurn) {
 	}
 	j := c.newJob(EntryReply, true, true)
 	j.utt = t.utt
+	if t.streamed != nil {
+		j.ctx = stt.WithStreamed(j.ctx, *t.streamed)
+	}
 	c.job = j
 	in := c.turnInput(j)
 	in.Utterance, in.Text = t.audio, t.text
@@ -1235,6 +1312,7 @@ func (c *call) runTurn(j *job, deps turn.Deps, in turn.Input) {
 	go func() {
 		defer c.wg.Done()
 		res, err := turn.Run(j.ctx, deps, in)
+		j.over.Store(true)
 		c.send(jobDone{job: j, res: &res, err: err})
 	}()
 }
@@ -1244,7 +1322,7 @@ func (c *call) turnDeps(j *job, t pendingTurn, in turn.Input) turn.Deps {
 	utt := t.utt
 	ignored := false
 	deps := turn.Deps{
-		STT: cfg.STT, Model: cfg.Model, Voice: cfg.Voice, Lines: cfg.Lines, Tools: cfg.Tools,
+		STT: cfg.STT, Model: cfg.Model, EarlyModel: cfg.EarlyModel, Voice: cfg.Voice, Lines: cfg.Lines, Tools: cfg.Tools,
 		Play: c.player(j), Clock: c.clock, WaitFillers: c.picker, ToolProgress: cfg.ToolProgress,
 		OnTranscribed: func(tr stt.Transcript) {
 			if t.reported {
@@ -1255,6 +1333,7 @@ func (c *call) turnDeps(j *job, t pendingTurn, in turn.Input) turn.Deps {
 				start, end = c.since(utt.startAt), c.since(utt.endAt)
 			}
 			ct := callerTurn(tr.Text, tr, start, end)
+			c.stamp(&ct, utt, c.clock.Now())
 			ct.Ignored = tr.Text == "" || ignored
 			c.observe(ct)
 		},
@@ -1338,6 +1417,8 @@ func (c *call) onEvent(e any) {
 		c.onJobDone(e)
 	case sttDone:
 		c.onTranscript(e)
+	case streamEv:
+		c.onStream(e.e)
 	case checkDone:
 		c.onCheck(e)
 	case *sayReq:
@@ -1369,6 +1450,17 @@ func (c *call) onEvent(e any) {
 
 func (c *call) onJobDone(d jobDone) {
 	j := d.job
+	if j.withdrawn {
+		return // an early turn the caller's next words cancelled: nothing of it is kept
+	}
+	if et := c.early; et != nil && et.job == j {
+		// The early turn ended by itself before it was confirmed: it did
+		// nothing, and the final end of turn starts afresh.
+		c.early = nil
+		j.withdrawn = true
+		c.observe(EarlyTurn{At: c.since(et.at), Text: et.text, Reason: "failed"})
+		return
+	}
 	if c.job == j {
 		c.job = nil
 		c.lastInterr = j.interruptible
@@ -1385,7 +1477,10 @@ func (c *call) onJobDone(d jobDone) {
 	switch {
 	case j.isTurn:
 		r := *d.res
-		if r.Transcript != "" && !r.Ignored {
+		// A cut turn's transcript is what the caller said before the barge-in
+		// that cut it, so it is no sign that a caller turn followed: a cut
+		// turn leaves the pending resume alone.
+		if r.Transcript != "" && !r.Ignored && !j.cut {
 			c.resume = nil // a caller turn followed the barge-in
 		}
 		c.pendingHist = append(c.pendingHist, r)
@@ -1437,6 +1532,7 @@ func (c *call) onTranscript(d sttDone) {
 	}
 	c.sttPending--
 	ct := callerTurn(d.text, d.tr, c.since(u.startAt), c.since(u.endAt))
+	c.stamp(&ct, u, d.at)
 	if d.err == nil && d.text == "" && d.tr.RecoveryHint != "" && c.ending == "" && !c.held &&
 		(!c.agentActive() || c.interruptibleNow()) && c.cfg.FixedReply != nil &&
 		slices.Contains(c.cfg.BargeIn.FixedReplyHints, d.tr.RecoveryHint) {
@@ -1526,6 +1622,7 @@ func (c *call) end(reason EndReason, msg string) {
 		return
 	}
 	c.ending = reason
+	c.withdrawEarly("ended")
 	c.dropIdleGen()
 	c.disarm(timerIdle)
 	c.disarm(timerSilence)

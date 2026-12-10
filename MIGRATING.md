@@ -64,3 +64,11 @@ Everything in v0.2.2 is additive except these changes to `Say`, `Hold` and `Resu
 - `Say` no longer waits forever for a voice that stops giving audio mid-line. After `session.DefaultSaySynthTimeout` (8 s) with no audio it gives up the rest of the line and returns `ErrSayStalled`. Set `SayOptions.SynthTimeout` to a negative duration to wait as before.
 - `Say` now returns `ErrSayTimeout`, `ErrSayCut` or `ErrSayStalled` where it returned `ErrNotHeard`. Each wraps `ErrNotHeard`, so `errors.Is(err, session.ErrNotHeard)` still works, but `err == session.ErrNotHeard` no longer matches.
 - `Hold` and `Resume` given a ctx that has already ended now always return `ErrHoldNotApplied` or `ErrResumeNotApplied` wrapped with ctx's error, and change nothing. In v0.2.1 such a request was sometimes applied anyway. `errors.Is(err, context.Canceled)` still matches, but `err == ctx.Err()` no longer does. Once the session has taken the request they wait for its answer even if ctx ends.
+
+## After v0.2.4 (unreleased)
+
+Everything is additive except these:
+
+- `tts.Kokoro` no longer waits forever for a server to start answering. After `tts.DefaultKokoroHeaderTimeout` (10 s) with no response headers, `Speak` returns `tts.ErrHeaderTimeout`. Set `Kokoro.HeaderTimeout` to a negative duration to wait as before, or to another value to change the wait. Servers that send their headers only once the audio is ready need a wait longer than their slowest sentence.
+- A barge-in that cuts a turn still in progress and transcribes to nothing is now followed by the resume line (or the cut sentence) after `BargeIn.ResumeAfter`, as the v0.2.0 notes above describe. Before, that happened only when the reply had already been generated in full. Set `ResumeAfter` to a negative duration to stay silent.
+- `turn.Timing.FirstToken` skips events marked `llm.Event.Injected`. Nothing in this module sets that mark, so the value changes only for a `Model` wrapper that starts setting it.

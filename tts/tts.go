@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 )
 
 // SampleRate is the rate of the PCM a Voice yields.
@@ -36,9 +37,44 @@ type Kokoro struct {
 	// APIKey, when set, is sent as a bearer token, for hosted servers.
 	APIKey string
 	HTTP   *http.Client
+	// HeaderTimeout is how long the request waits for the response headers,
+	// connecting included, whichever client HTTP is. Once they arrive the
+	// wait is over, so a long sentence still streams. A request that misses
+	// it is given up and Speak returns ErrHeaderTimeout. Zero uses
+	// DefaultKokoroHeaderTimeout; a negative value waits as long as ctx
+	// allows.
+	HeaderTimeout time.Duration
+	// FirstAudioTimeout is how long one Speak call may take to yield its
+	// first audio, from when Speak is called: connecting and the wait for
+	// headers count. A call that misses it is cancelled and fails with
+	// ErrFirstAudioTimeout, as Speak's error when the answer had not
+	// started and as the stream's error Chunk otherwise. It does not bound
+	// the audio after the first. Zero or less sets no limit beyond ctx.
+	FirstAudioTimeout time.Duration
 }
 
+// DefaultKokoroHeaderTimeout is how long a Kokoro request waits for the
+// server to start answering, connecting included, unless
+// Kokoro.HeaderTimeout says otherwise. Kokoro makes one request and never
+// sends it again, and some OpenAI-style servers send their headers only once
+// the audio is ready, so this is not a cue to try again, as
+// DefaultHeaderTimeout is for Zonos3: it ends a request to a server that has
+// stopped answering, and is well above what a working server takes.
+const DefaultKokoroHeaderTimeout = 10 * time.Second
+
 var _ Voice = (*Kokoro)(nil)
+
+// headerWait is how long the request waits for the response headers, or 0
+// for no limit.
+func (k *Kokoro) headerWait() time.Duration {
+	switch {
+	case k.HeaderTimeout == 0:
+		return DefaultKokoroHeaderTimeout
+	case k.HeaderTimeout < 0:
+		return 0
+	}
+	return k.HeaderTimeout
+}
 
 // Speak requests streamed 16-bit PCM and yields it in chunks as it arrives.
 func (k *Kokoro) Speak(ctx context.Context, text, lang string) (<-chan Chunk, error) {
@@ -54,8 +90,10 @@ func (k *Kokoro) Speak(ctx context.Context, text, lang string) (<-chan Chunk, er
 		"model": model, "input": text, "voice": voice,
 		"response_format": "pcm", "stream": true,
 	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, k.BaseURL+"/audio/speech", bytes.NewReader(body))
+	fa := awaitFirstAudio(ctx, k.FirstAudioTimeout)
+	req, err := http.NewRequestWithContext(fa.ctx, http.MethodPost, k.BaseURL+"/audio/speech", bytes.NewReader(body))
 	if err != nil {
+		fa.stop()
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -66,18 +104,33 @@ func (k *Kokoro) Speak(ctx context.Context, text, lang string) (<-chan Chunk, er
 	if hc == nil {
 		hc = http.DefaultClient
 	}
-	resp, err := hc.Do(req)
+	resp, err := sendWithin(hc, req, k.headerWait())
 	if err != nil {
-		return nil, fmt.Errorf("tts: %w", err)
+		if late := fa.expired(); late != nil && ctx.Err() == nil {
+			err = late
+		}
+		fa.stop()
+		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
+		fa.stop()
 		return nil, fmt.Errorf("tts: status %d", resp.StatusCode)
 	}
 	out := make(chan Chunk, 8)
 	go func() {
 		defer close(out)
+		defer fa.stop()
 		defer resp.Body.Close()
+		fail := func(err error) {
+			if ctx.Err() != nil {
+				return
+			}
+			select {
+			case out <- Chunk{Err: err}:
+			case <-ctx.Done():
+			}
+		}
 		buf := make([]byte, 9600) // 200 ms at 24 kHz
 		var carry []byte          // an odd byte left between reads
 		for {
@@ -88,6 +141,12 @@ func (k *Kokoro) Speak(ctx context.Context, text, lang string) (<-chan Chunk, er
 				pcm := make([]int16, even/2)
 				binary.Read(bytes.NewReader(data[:even]), binary.LittleEndian, pcm)
 				carry = append([]byte(nil), data[even:]...)
+				if len(pcm) > 0 && !fa.arrived() {
+					if late := fa.expired(); late != nil {
+						fail(late)
+					}
+					return
+				}
 				select {
 				case out <- Chunk{PCM: pcm}:
 				case <-ctx.Done():
@@ -98,11 +157,10 @@ func (k *Kokoro) Speak(ctx context.Context, text, lang string) (<-chan Chunk, er
 				return
 			}
 			if err != nil {
-				if ctx.Err() == nil {
-					select {
-					case out <- Chunk{Err: fmt.Errorf("tts: read: %w", err)}:
-					case <-ctx.Done():
-					}
+				if late := fa.expired(); late != nil {
+					fail(late)
+				} else {
+					fail(fmt.Errorf("tts: read: %w", err))
 				}
 				return
 			}
