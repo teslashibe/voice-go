@@ -14,9 +14,9 @@ It started as three separate voice products: a clinic phone agent, an iPhone voi
 | `fillers` | Wait fillers for long tool calls, loaded from a YAML or JSON file: your phrases, when the first one plays, how often after that, a cap per wait, and per-tool overrides |
 | `transport/plivo` | Plivo Audio Streams as a `Line`, answer XML, request signature checks, and the transfer, hang-up and stop-stream calls |
 | `transport/ws` | A phone app's WebSocket as a `Line`: 16 kHz PCM in binary frames, paced playback, JSON control messages. The wire contract is in `transport/ws/PROTOCOL.md` |
-| `stt` | Any OpenAI-style `/audio/transcriptions` server, with a runaway-token cap, timeouts and one retry |
-| `llm` | Any OpenAI-style `/chat/completions` server, streamed, with tool-call assembly, a `ToolStart` event as soon as the model names a tool, reasoning settings per server and a backup server |
-| `tts` | OpenAI-style `/audio/speech` servers such as Kokoro, and ZONOS on SGLang, streamed, with timeouts and one retry |
+| `stt` | Any OpenAI-style `/audio/transcriptions` server, with a runaway-token cap, timeouts per request and per call, one retry and an optional vocabulary prompt |
+| `llm` | Any OpenAI-style `/chat/completions` server, streamed, with tool-call assembly, a `ToolStart` event as soon as the model names a tool, reasoning settings per server, a backup server, and optional time limits to the first token and the whole reply |
+| `tts` | OpenAI-style `/audio/speech` servers such as Kokoro, and ZONOS on SGLang, streamed, with a timeout on the wait for an answer, an optional one to first audio, and one retry for ZONOS |
 | `vad` | Silero VAD and Smart Turn over ONNX Runtime, a pure-Go RMS detector, and an endpointer that turns frame scores into turn events |
 | `audio` | μ-law, whole-buffer and streaming resampling, and a phone-path simulation for replay tests |
 | `tools` | The tool interface the model calls |
