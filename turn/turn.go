@@ -257,7 +257,9 @@ func (r *run) round(req llm.Request, msgIdx, round int) (said string, calls []ll
 			}
 			break
 		}
-		if !r.gotToken && (ev.Text != "" || len(ev.ToolCalls) > 0 || ev.ToolStart != "") {
+		// An event a wrapping Model put in (a holding line, say) is acted on
+		// below but is not the model's first token.
+		if !r.gotToken && !ev.Injected && (ev.Text != "" || len(ev.ToolCalls) > 0 || ev.ToolStart != "") {
 			r.gotToken = true
 			r.res.Timing.FirstToken = r.since()
 		}

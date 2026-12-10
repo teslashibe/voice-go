@@ -248,7 +248,10 @@ type Input struct {
 // Timing is how long each stage took, from the decided end of turn.
 type Timing struct {
 	Transcribed time.Duration // transcript back
-	FirstToken  time.Duration // first text or tool call from the model
+	// FirstToken is the model's own first text or tool call. An event marked
+	// llm.Event.Injected does not count, so a holding line a wrapping Model
+	// had the turn say is not taken for it. Zero when the model sent none.
+	FirstToken  time.Duration
 	FirstSpoken time.Duration // first complete sentence handed to the voice
 	FirstAudio  time.Duration // first audio from the voice
 	Done        time.Duration // all audio made
