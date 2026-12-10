@@ -594,6 +594,6 @@ func (c *call) holdTurn(t pendingTurn) {
 	case t.text != "":
 		c.queued = append(c.queued, t.text)
 	case t.utt != nil && len(t.audio) > 0:
-		c.transcribe(t.utt, t.audio, true)
+		c.transcribeWith(t.utt, t.audio, true, t.streamed)
 	}
 }

@@ -38,8 +38,19 @@ const (
 
 // Event is something that happened on a call. Times are from call start.
 // It is one of CallerTurn, BotEntry, ToolCall, ToolResult, TurnTimings,
-// ReplyHeard, BargedIn or CallEnded.
+// ReplyHeard, BargedIn, StreamState or CallEnded.
 type Event interface{ event() }
+
+// What ended a caller's turn, for CallerTurn.EndedBy.
+const (
+	// TurnEndedBySilence: the silence rule. With a streaming recognizer it
+	// is the backstop.
+	TurnEndedBySilence = "silence"
+	// TurnEndedByStream: the streaming recognizer's end-of-turn event.
+	TurnEndedByStream = "stream"
+	// TurnEndedByCheck: Config.EndOfTurnCheck said the caller was done.
+	TurnEndedByCheck = "check"
+)
 
 // CallerTurn is something the caller said.
 type CallerTurn struct {
@@ -61,6 +72,21 @@ type CallerTurn struct {
 	// detected, because Config.Language named none, rather than an echo of
 	// the language the request named; see stt.Transcript.LanguageDetected.
 	LanguageDetected bool
+	// Recognizer names what gave the words (stt.Transcript.Source), empty
+	// when the transcriber has no name.
+	Recognizer string
+	// Backup is set when a backup gave the words: the transcriber's own
+	// (stt.Transcript.Backup), or, on a call with a streaming recognizer,
+	// the silence rule and STT because the recognizer did not end this turn.
+	Backup bool
+	// EndedBy says what ended the turn: TurnEndedBySilence,
+	// TurnEndedByStream or TurnEndedByCheck. It is empty for words that
+	// were not a turn of their own.
+	EndedBy string
+	// FinalAfter is the time from the end of the caller's speech to the
+	// final transcript being in hand: the end-of-turn wait plus any
+	// transcription. Zero when the end of speech is not known.
+	FinalAfter time.Duration
 }
 
 // BotEntry is one sentence the agent sent to the line.
@@ -114,8 +140,22 @@ type CallEnded struct {
 func callerTurn(text string, tr stt.Transcript, start, end time.Duration) CallerTurn {
 	return CallerTurn{Text: text, Start: start, End: end,
 		Language: tr.Language, Confidence: tr.Confidence, NoSpeechProb: tr.NoSpeechProb,
-		LanguageDetected: tr.LanguageDetected}
+		LanguageDetected: tr.LanguageDetected, Recognizer: tr.Source, Backup: tr.Backup}
 }
+
+// StreamState reports the streaming recognizer (Config.Streaming) starting
+// to listen or stopping. While it is down the silence rule ends turns and
+// STT transcribes them.
+type StreamState struct {
+	At time.Duration
+	Up bool
+	// Err is why it went down, or why it could not be opened.
+	Err error
+	// Final is set when it will not come back for the rest of the call.
+	Final bool
+}
+
+func (StreamState) event() {}
 
 func (CallerTurn) event()  {}
 func (BotEntry) event()    {}

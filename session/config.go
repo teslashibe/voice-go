@@ -23,6 +23,11 @@ const (
 	DefaultMinSpeech     = 96 * time.Millisecond
 	DefaultMinVoice      = 400 * time.Millisecond
 	DefaultEndOfTurnWait = 2 * time.Second
+	// DefaultStreamBackstop is how long after the caller's last speech a
+	// healthy streaming recognizer has to end the turn before the silence
+	// rule ends it instead. It is past Deepgram Flux's own 5 s timeout, so
+	// a recognizer that is working always gets there first.
+	DefaultStreamBackstop = 6500 * time.Millisecond
 	// DefaultMinWords is the word count v0.1 used when BargeIn.MinWords was
 	// zero. Since v0.2 zero means voice alone; set MinWords to this to keep
 	// the old behaviour.
@@ -64,6 +69,28 @@ type Config struct {
 	// on the same Voice and warm it at startup. New makes one when nil; it
 	// must wrap Voice.
 	Lines *LineCache
+
+	// Streaming, when set, is a recognizer that listens to the whole call
+	// and says when the caller's turn is over and what they said. The turn
+	// then ends on its end-of-turn event instead of the silence rule, and
+	// its transcript reaches STT through the context (stt.WithStreamed): an
+	// stt.Streamed in STT's chain answers with it, and an STT without one
+	// transcribes the turn's audio itself.
+	//
+	// The silence rule stays as the backstop. A turn is ended by it, and
+	// transcribed by STT, when the recognizer is down or went down during
+	// the turn, when it heard no turn where the detector heard speech, and
+	// when it is up but has not ended the turn StreamBackstop after the
+	// caller's last speech. EndOfTurn and EndOfTurnCheck are not asked
+	// about a turn the recognizer is following.
+	//
+	// Nil keeps the session exactly as it is without one.
+	Streaming stt.StreamingTranscriber
+	// StreamBackstop is how long after the caller's last speech a streaming
+	// recognizer that is up and following the turn has to end it.
+	// DefaultStreamBackstop when zero. Keep it above the recognizer's own
+	// end-of-turn timeout.
+	StreamBackstop time.Duration
 
 	// Detector makes the call's voice activity detector (one per call).
 	Detector func() (vad.Detector, error)
@@ -294,6 +321,9 @@ func (c *Config) defaults() {
 	if c.EndOfTurnWait == 0 {
 		c.EndOfTurnWait = DefaultEndOfTurnWait
 	}
+	if c.StreamBackstop == 0 {
+		c.StreamBackstop = DefaultStreamBackstop
+	}
 	if c.BargeIn.MinVoice == 0 {
 		c.BargeIn.MinVoice = DefaultMinVoice
 	}
@@ -345,7 +375,7 @@ func (c *Config) validate() error {
 		"EndOfTurnWait": c.EndOfTurnWait, "ToolTimeout": c.ToolTimeout, "BargeIn.MinVoice": c.BargeIn.MinVoice,
 		"Idle.After": c.Idle.After, "SilenceTimeout": c.SilenceTimeout, "MaxDuration": c.MaxDuration,
 		"BargeIn.Backoff": c.BargeIn.Backoff, "EndOfTurnCheckPause": c.EndOfTurnCheckPause,
-		"Idle.GenerateTimeout": c.Idle.GenerateTimeout,
+		"Idle.GenerateTimeout": c.Idle.GenerateTimeout, "StreamBackstop": c.StreamBackstop,
 	} {
 		if d < 0 {
 			errs = append(errs, fmt.Errorf("%s is negative", name))
