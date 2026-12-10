@@ -466,6 +466,8 @@ func (c *call) hold(on bool) error {
 		return nil
 	}
 	c.held = true
+	// A turn begun early, before the hold, is not the answer to give after it.
+	c.withdrawEarly("held")
 	c.dropIdleGen()
 	c.disarm(timerResume)
 	c.resume = nil
@@ -594,6 +596,6 @@ func (c *call) holdTurn(t pendingTurn) {
 	case t.text != "":
 		c.queued = append(c.queued, t.text)
 	case t.utt != nil && len(t.audio) > 0:
-		c.transcribe(t.utt, t.audio, true)
+		c.transcribeWith(t.utt, t.audio, true, t.streamed)
 	}
 }

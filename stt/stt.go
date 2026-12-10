@@ -42,6 +42,13 @@ type Transcript struct {
 	// held no speech: the segments' no_speech_prob, weighted by each
 	// segment's length. It is nil when the answer carried none.
 	NoSpeechProb *float64
+	// Source names the recognizer that gave the text, such as
+	// "deepgram-flux" or an OpenAI client's Name. It is empty when the
+	// recognizer has no name.
+	Source string `json:",omitempty"`
+	// Backup is true when the recognizer first asked failed or ran out of
+	// time and a backup gave the text (see Fallback).
+	Backup bool `json:",omitempty"`
 }
 
 // Transcriber turns 16 kHz PCM into text.
@@ -90,6 +97,9 @@ var errTotalTimeout = errors.New("stt: whole call timeout")
 type OpenAI struct {
 	BaseURL string // ends in /v1
 	Model   string
+	// Name, when set, is reported as Transcript.Source, so a call record
+	// can say which recognizer answered.
+	Name string
 	// APIKey, when set, is sent as a bearer token, for hosted servers.
 	APIKey string
 	HTTP   *http.Client
@@ -318,7 +328,7 @@ func (c *OpenAI) send(ctx context.Context, body []byte, contentType string, wait
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return Transcript{}, fmt.Errorf("stt: decode response")
 	}
-	tr := Transcript{Text: out.Text, Language: out.Language}
+	tr := Transcript{Text: out.Text, Language: out.Language, Source: c.Name}
 	if m, ok := weightedMean(out.Segments, func(s segment) *float64 { return s.AvgLogprob }); ok {
 		conf := math.Exp(m)
 		tr.Confidence = &conf

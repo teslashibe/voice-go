@@ -143,7 +143,13 @@ type Deps struct {
 
 	STT   stt.Transcriber
 	Model llm.Model
-	Voice tts.Voice
+	// EarlyModel is the provider's own client: the model with none of the
+	// wrappers Model may carry. An early turn (see Early) sends its first
+	// request there before it is confirmed. The answer is used only if
+	// Model, asked after the confirmation, reaches an llm.Prefetched with
+	// that same request. Nil sends nothing early.
+	EarlyModel llm.Model
+	Voice      tts.Voice
 	// Lines speaks fixed lines (fillers, tool lines, the fallback). A
 	// session passes its line cache here. Voice is used when nil.
 	Lines tts.Voice
@@ -256,6 +262,12 @@ type Timing struct {
 	FirstAudio  time.Duration // first audio from the voice
 	Done        time.Duration // all audio made
 	ToolRounds  int
+	// EarlyLead is set for an early turn (see Early) whose first answer was
+	// the one asked for early: how long before the confirmed end of turn
+	// the model was asked. It is zero when that answer was not used. The
+	// other timings of an early turn count from the confirmed end of turn,
+	// as they do for any other turn.
+	EarlyLead time.Duration
 }
 
 // Result is what happened in the turn.
