@@ -106,3 +106,50 @@ func TestCallerCancelIsNotRetried(t *testing.T) {
 		t.Fatalf("err %v after %d requests", err, calls.Load())
 	}
 }
+
+func TestTotalTimeoutGrowsWithAudioAndIsOffByDefault(t *testing.T) {
+	if got := (&OpenAI{}).total(16000); got != 0 {
+		t.Fatalf("zero value: %v, want no limit", got)
+	}
+	if got := (&OpenAI{TotalTimeout: -1}).total(16000); got != 0 {
+		t.Fatalf("negative: %v, want no limit", got)
+	}
+	if got := (&OpenAI{TotalTimeout: 3 * time.Second}).total(10 * 16000); got != 4*time.Second {
+		t.Fatalf("10 s of audio: %v, want 4s", got)
+	}
+	if got := (&OpenAI{TotalTimeout: 3 * time.Second, TimeoutPerAudioSecond: -1}).total(10 * 16000); got != 3*time.Second {
+		t.Fatalf("no per-second time: %v", got)
+	}
+}
+
+func TestTotalTimeoutBoundsTheCallAcrossRetries(t *testing.T) {
+	srv, calls := server(t, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+	// Each request is given up at 150 ms and sent again, up to 20 times:
+	// about 3 s, were the whole call not bounded to 400 ms.
+	c := &OpenAI{BaseURL: srv.URL + "/v1", Model: "asr", Timeout: 150 * time.Millisecond, TimeoutPerAudioSecond: -1,
+		Retries: 20, TotalTimeout: 400 * time.Millisecond}
+	start := time.Now()
+	_, err := c.Transcribe(context.Background(), make([]int16, 10), "")
+	took := time.Since(start)
+	if !errors.Is(err, ErrTimeout) || took < 350*time.Millisecond || took > 1500*time.Millisecond {
+		t.Fatalf("err %v after %v", err, took)
+	}
+	if n := calls.Load(); n < 2 || n > 3 {
+		t.Fatalf("%d requests in a 400 ms call of 150 ms requests", n)
+	}
+}
+
+func TestTotalTimeoutLeavesAnAnswerInTimeAndACancelAlone(t *testing.T) {
+	srv, calls := server(t, 503)
+	c := &OpenAI{BaseURL: srv.URL + "/v1", Model: "asr", TotalTimeout: 5 * time.Second}
+	if tr, err := c.Transcribe(context.Background(), make([]int16, 10), ""); err != nil || tr.Text != "hello" || calls.Load() != 2 {
+		t.Fatalf("%q, err %v after %d requests", tr.Text, err, calls.Load())
+	}
+	srv, _ = server(t, 0, 0)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	c = &OpenAI{BaseURL: srv.URL + "/v1", Model: "asr", TotalTimeout: 5 * time.Second}
+	if _, err := c.Transcribe(ctx, make([]int16, 10), ""); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrTimeout) {
+		t.Fatalf("the caller's own deadline was reported as %v", err)
+	}
+}

@@ -60,7 +60,8 @@ type Request struct {
 	Extra map[string]any
 }
 
-// Event is one piece of a streamed answer. Exactly one field is set.
+// Event is one piece of a streamed answer. Exactly one of Text, ToolCalls,
+// ToolStart and Err is set.
 type Event struct {
 	Text      string     // a text delta
 	ToolCalls []ToolCall // all tool calls, sent once when the stream finishes
@@ -68,6 +69,14 @@ type Event struct {
 	// turn can speak that tool's start message before the call is complete
 	ToolStart string
 	Err       error
+	// Injected marks an event the model did not send: one a Model that
+	// wraps another put into the stream itself, such as a ToolStart that
+	// only makes the turn say a holding line while the model is slow, or a
+	// fixed line sent as Text when the model ran out of time. A turn acts
+	// on it like any other event, but does not take it for the model's
+	// first token (turn.Timing.FirstToken). The clients in this package
+	// never set it.
+	Injected bool
 }
 
 // Model streams the next assistant message.

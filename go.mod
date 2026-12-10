@@ -7,3 +7,5 @@ require (
 	gonum.org/v1/gonum v0.17.0
 	sigs.k8s.io/yaml v1.4.0
 )
+
+require github.com/gorilla/websocket v1.5.3

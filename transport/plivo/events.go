@@ -86,7 +86,7 @@ type dtmfMsg struct {
 }
 
 // extraHeadersFrom reads extra_headers whether Plivo sends it as a
-// "k=v;k=v" string or as a JSON object.
+// "k=v;k=v" string, a JSON object, or a JSON object encoded as a string.
 func extraHeadersFrom(raw json.RawMessage) (string, map[string]string) {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 || string(raw) == "null" {
@@ -94,7 +94,12 @@ func extraHeadersFrom(raw json.RawMessage) (string, map[string]string) {
 	}
 	var s string
 	if err := json.Unmarshal(raw, &s); err == nil {
-		return s, ParseExtraHeaders(s)
+		if !strings.HasPrefix(strings.TrimSpace(s), "{") {
+			return s, ParseExtraHeaders(s)
+		}
+		// Some provider start events JSON-encode the object inside the
+		// extra_headers string. Decode that one object layer as well.
+		raw = json.RawMessage(s)
 	}
 	var obj map[string]any
 	if err := json.Unmarshal(raw, &obj); err == nil {

@@ -33,6 +33,24 @@ func (c *LineCache) wraps(v tts.Voice) bool {
 	return c.voice == v
 }
 
+// Store seeds a fixed sentence with verified mono PCM at tts.SampleRate.
+// Copy it into short chunks so playback remains interruptible.
+func (c *LineCache) Store(text, lang string, pcm []int16) {
+	if text == "" || len(pcm) == 0 {
+		return
+	}
+	samples := append([]int16(nil), pcm...)
+	var chunks [][]int16
+	for len(samples) > 0 {
+		n := min(len(samples), tts.SampleRate/25)
+		chunks = append(chunks, samples[:n:n])
+		samples = samples[n:]
+	}
+	c.mu.Lock()
+	c.lines[cacheKey{text, lang}] = chunks
+	c.mu.Unlock()
+}
+
 // Has reports whether text is cached for lang.
 func (c *LineCache) Has(text, lang string) bool {
 	c.mu.Lock()

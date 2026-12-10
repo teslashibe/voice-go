@@ -24,14 +24,35 @@ type run struct {
 	startSaid  map[string]bool
 	gotToken   bool
 	spokeFirst bool
+
+	// pre is the first model request, sent before the turn was confirmed
+	// (an early turn); lead is how long before.
+	pre  *llm.Prefetch
+	lead time.Duration
 }
 
 func (r *run) since() time.Duration { return r.clock.Now().Sub(r.start) }
+
+// request is the model request for the conversation so far.
+func (r *run) request(msgs []llm.Message, retry bool) llm.Request {
+	req := llm.Request{Messages: msgs, MaxTokens: r.in.MaxTokens}
+	if r.in.Temperature != nil {
+		req.Temperature = r.in.Temperature
+	}
+	if !retry {
+		req.Tools = r.in.Tools // the retry after a fallback asks for words only
+	}
+	return req
+}
 
 // Run plays one turn. Cancelling ctx (the caller spoke over the agent, the
 // line closed) stops the model and the voice; tool calls already sent run on
 // to their own timeout and their results are kept. The partial Result is
 // returned with ctx's error.
+//
+// When ctx carries an Early (WithEarly) the turn is an early one: until it
+// is confirmed Run only sends the first model request to Deps.EarlyModel
+// and keeps the answer. See Early.
 func Run(ctx context.Context, d Deps, in Input) (Result, error) {
 	r := &run{ctx: ctx, d: d, in: in, clock: d.Clock, startSaid: map[string]bool{}}
 	if r.clock == nil {
@@ -45,6 +66,7 @@ func Run(ctx context.Context, d Deps, in Input) (Result, error) {
 	msgs := make([]llm.Message, 0, len(in.History)+4)
 	msgs = append(msgs, llm.Message{Role: "system", Content: in.System})
 	msgs = append(msgs, in.History...)
+	var fixed string
 	if in.Opening {
 		if t := strings.TrimSpace(in.Text); t != "" {
 			msgs = append(msgs, llm.Message{Role: "user", Content: t})
@@ -52,6 +74,28 @@ func Run(ctx context.Context, d Deps, in Input) (Result, error) {
 		in.Tools = nil
 		r.in.Tools = nil
 	} else {
+		if e := EarlyFrom(ctx); e != nil && !e.Confirmed() {
+			// An early turn: the model's provider is asked now, with the
+			// words the turn was begun on, and nothing else happens until
+			// the end of turn is confirmed.
+			asked := r.clock.Now()
+			if st, ok := stt.StreamedFrom(ctx); ok && d.EarlyModel != nil && in.Text == "" {
+				if text := strings.TrimSpace(st.Text); text != "" {
+					draft := append(append([]llm.Message(nil), msgs...), llm.Message{Role: "user", Content: text})
+					r.pre = llm.StartPrefetch(ctx, d.EarlyModel, r.request(draft, false))
+					defer r.pre.Cancel()
+				}
+			}
+			if err := e.wait(ctx); err != nil {
+				r.res.Cancelled = true
+				return r.res, err
+			}
+			if e.utterance != nil {
+				in.Utterance, r.in.Utterance = e.utterance, e.utterance
+			}
+			r.start = r.clock.Now()
+			r.lead = r.start.Sub(asked)
+		}
 		tr := stt.Transcript{Text: in.Text}
 		if in.Text == "" {
 			var err error
@@ -74,19 +118,35 @@ func Run(ctx context.Context, d Deps, in Input) (Result, error) {
 		if d.OnTranscript != nil {
 			d.OnTranscript(r.res.Transcript)
 		}
-		if r.res.Transcript == "" || r.res.Ignored {
-			return r.res, ctx.Err() // nothing was said: no model call
+		if d.FixedReply != nil && !r.res.Ignored && ctx.Err() == nil {
+			fixed = strings.TrimSpace(d.FixedReply(tr))
 		}
-		user := llm.Message{Role: "user", Content: r.res.Transcript}
-		msgs = append(msgs, user)
-		r.res.Messages = append(r.res.Messages, user)
+		if r.res.Ignored || r.res.Transcript == "" && fixed == "" {
+			return r.res, ctx.Err()
+		}
+		if r.res.Transcript != "" {
+			user := llm.Message{Role: "user", Content: r.res.Transcript}
+			msgs = append(msgs, user)
+			r.res.Messages = append(r.res.Messages, user)
+		}
 	}
 
 	voiceLang := in.VoiceLang
 	if voiceLang == "" {
 		voiceLang = in.Lang
 	}
+	if fixed != "" && d.Lines != nil {
+		r.d.Voice = d.Lines
+	}
 	r.sp = newSpeaker(r, voiceLang)
+	if fixed != "" {
+		idx := len(r.res.Messages)
+		r.res.Messages = append(r.res.Messages, llm.Message{Role: "assistant", Content: fixed})
+		for _, s := range SplitSentences(fixed) {
+			r.say(s, KindReply, idx, -1, "")
+		}
+		return r.finish(nil, nil)
+	}
 
 	maxRounds := in.MaxToolRounds
 	if maxRounds <= 0 {
@@ -105,13 +165,7 @@ func Run(ctx context.Context, d Deps, in Input) (Result, error) {
 	}
 	for round := 0; ; round++ {
 		retry := retried
-		req := llm.Request{Messages: msgs, MaxTokens: in.MaxTokens}
-		if in.Temperature != nil {
-			req.Temperature = in.Temperature
-		}
-		if !retry {
-			req.Tools = in.Tools // the retry after a fallback asks for words only
-		}
+		req := r.request(msgs, retry)
 		msgIdx := len(r.res.Messages)
 		said, calls, err := r.round(req, msgIdx, round)
 		if ctx.Err() != nil {
@@ -188,8 +242,12 @@ func Run(ctx context.Context, d Deps, in Input) (Result, error) {
 			fallback(FallbackEmpty)
 		}
 	}
-	r.sp.close()
+	return r.finish(kept, runErr)
+}
 
+func (r *run) finish(kept map[int]bool, runErr error) (Result, error) {
+	ctx := r.ctx
+	r.sp.close()
 	sp := r.sp
 	r.res.Sentences = sp.sentences
 	for i := range r.res.Sentences {
@@ -222,11 +280,26 @@ func Run(ctx context.Context, d Deps, in Input) (Result, error) {
 
 // round streams one model answer, speaking sentences as they complete.
 func (r *run) round(req llm.Request, msgIdx, round int) (said string, calls []llm.ToolCall, err error) {
-	ch, err := r.d.Model.Stream(r.ctx, req)
+	ctx := r.ctx
+	if pre := r.pre; pre != nil {
+		// Only the turn's first request can be the one sent early. A
+		// Prefetched model under Model's wrappers takes its answer if the
+		// request reaches it unchanged; otherwise it is given up.
+		r.pre = nil
+		ctx = llm.WithPrefetch(ctx, pre)
+		defer func() {
+			if pre.Taken() {
+				r.res.Timing.EarlyLead = r.lead
+			} else {
+				pre.Cancel()
+			}
+		}()
+	}
+	ch, err := r.d.Model.Stream(ctx, req)
 	if err != nil {
 		return "", nil, err
 	}
-	var sp splitter
+	sp := splitter{canSplitFirstClause: r.in.CanSplitFirstClause}
 	var text strings.Builder
 	fillerSaid := false
 	for ev := range ch {
@@ -236,7 +309,9 @@ func (r *run) round(req llm.Request, msgIdx, round int) (said string, calls []ll
 			}
 			break
 		}
-		if !r.gotToken && (ev.Text != "" || len(ev.ToolCalls) > 0 || ev.ToolStart != "") {
+		// An event a wrapping Model put in (a holding line, say) is acted on
+		// below but is not the model's first token.
+		if !r.gotToken && !ev.Injected && (ev.Text != "" || len(ev.ToolCalls) > 0 || ev.ToolStart != "") {
 			r.gotToken = true
 			r.res.Timing.FirstToken = r.since()
 		}

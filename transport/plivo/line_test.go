@@ -251,6 +251,58 @@ func TestStartParsesInfoAndToken(t *testing.T) {
 	}
 }
 
+// The provider can encode the extra_headers object inside a JSON string.
+// Exercise Start so decoding is verified through the public transport API.
+func TestStartExtraHeadersRepresentations(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		extra  any
+		nested bool
+		want   string
+	}{
+		{"pairs", "call=abc;token=s3cret", false, "abc"},
+		{"object", map[string]string{"call": "abc", "token": "s3cret"}, false, "abc"},
+		{"object string", `{"call":"abc","token":"s3cret"}`, false, "abc"},
+		{"nested object string", ` {"call":"abc","token":"s3cret"} `, true, "abc"},
+		{"empty object string", `{}`, false, ""},
+		{"malformed object string", `{"call":"abc"`, false, ""},
+		{"null", nil, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := newFakeConn(nil)
+			line := NewLine(conn, LineOptions{})
+			defer line.Hangup(context.Background())
+			event := startEvent("audio/x-mulaw", 8000, "")
+			if tc.nested {
+				delete(event, "extra_headers")
+				event["start"].(map[string]any)["extra_headers"] = tc.extra
+			} else {
+				event["extra_headers"] = tc.extra
+			}
+			conn.send(t, event)
+			info, err := line.Start(ctxT(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.CallID != "call-0001" || info.StreamID != "stream-0001" {
+				t.Fatal("start event identifiers changed")
+			}
+			if info.ExtraHeaders["call"] != tc.want {
+				t.Fatalf("call header = %q, want %q", info.ExtraHeaders["call"], tc.want)
+			}
+			if info.HeaderEquals("call", "wrong") || info.HeaderEquals("missing", "") {
+				t.Fatal("header validation accepted a mismatch or missing header")
+			}
+			if tc.want != "" && !info.HeaderEquals("call", tc.want) {
+				t.Fatal("decoded token does not match")
+			}
+			if value, ok := tc.extra.(string); ok && info.RawExtraHeaders != value {
+				t.Fatal("raw string header was changed")
+			}
+		})
+	}
+}
+
 func TestStartAcceptsStringSampleRate(t *testing.T) {
 	conn := newFakeConn(nil)
 	l := NewLine(conn, LineOptions{})

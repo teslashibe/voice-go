@@ -56,6 +56,14 @@ type Zonos3 struct {
 	// long sentence still streams; bound the whole call with ctx. Zero uses
 	// DefaultHeaderTimeout; a negative value waits as long as ctx allows.
 	HeaderTimeout time.Duration
+	// FirstAudioTimeout is how long one Speak call may take to yield its
+	// first audio, from when Speak is called: connecting, the wait for
+	// headers and the retry all count. A call that misses it is cancelled,
+	// is not sent again, and fails with ErrFirstAudioTimeout, as Speak's
+	// error when no answer had started and as the stream's error Chunk
+	// otherwise. It does not bound the audio after the first. Zero or less
+	// sets no limit beyond ctx.
+	FirstAudioTimeout time.Duration
 }
 
 var _ Voice = (*Zonos3)(nil)
@@ -73,15 +81,24 @@ func (z *Zonos3) Speak(ctx context.Context, text, lang string) (<-chan Chunk, er
 		"input": text, "references": []map[string]string{{"audio_path": clip}},
 		"stream": true, "response_format": "pcm",
 	})
+	fa := awaitFirstAudio(ctx, z.FirstAudioTimeout)
 	tries := 0
-	resp, format, err := z.open(ctx, body, &tries)
+	resp, format, err := z.open(fa.ctx, body, &tries)
 	if err != nil {
+		if late := fa.expired(); late != nil && ctx.Err() == nil {
+			err = late
+		}
+		fa.stop()
 		return nil, err
 	}
 	out := make(chan Chunk, 8)
 	go func() {
 		defer close(out)
+		defer fa.stop()
 		send := func(c Chunk) bool {
+			if len(c.PCM) > 0 && !fa.arrived() {
+				return false // too late: the call ends with ErrFirstAudioTimeout
+			}
 			select {
 			case out <- c:
 				return true
@@ -91,16 +108,16 @@ func (z *Zonos3) Speak(ctx context.Context, text, lang string) (<-chan Chunk, er
 		}
 		for {
 			heard, err := readPCM(resp.Body, format, send)
-			if err == nil || ctx.Err() != nil {
-				return
-			}
-			if !heard && tries < zonosAttempts {
+			if err != nil && !heard && tries < zonosAttempts && fa.ctx.Err() == nil {
 				// The stream broke before any audio: one more request.
-				if resp, format, err = z.open(ctx, body, &tries); err == nil {
+				if resp, format, err = z.open(fa.ctx, body, &tries); err == nil {
 					continue
 				}
 			}
-			if ctx.Err() == nil {
+			if late := fa.expired(); late != nil {
+				err = late
+			}
+			if err != nil && ctx.Err() == nil {
 				send(Chunk{Err: err})
 			}
 			return

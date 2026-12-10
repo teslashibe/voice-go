@@ -176,3 +176,37 @@ func TestSplitter(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestFirstClausePolicyAndSentenceTiming(t *testing.T) {
+	for _, custom := range []bool{false, true} {
+		model := &fakeModel{rounds: [][]llm.Event{{{Text: "I can do Saturday,"}, {Text: " March first. "}, {Text: "Does that work?"}}}}
+		in := Input{Lang: "en", Text: "What dates are available?", ID: "test-turn"}
+		if custom {
+			in.CanSplitFirstClause = func(prefix string) bool { return prefix != "I can do Saturday" }
+		}
+		voice := &fakeVoice{}
+		var times []SentenceTiming
+		delay := 8 * time.Millisecond
+		d := Deps{Model: model, Voice: voice, Play: func(_ context.Context, pcm []int16, _ string) error {
+			if len(pcm) > 0 {
+				time.Sleep(delay)
+			}
+			return nil
+		}, OnSentenceTiming: func(v SentenceTiming) { times = append(times, v) }}
+		if _, err := Run(context.Background(), d, in); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"I can do Saturday,", "March first.", "Does that work?"}
+		if custom {
+			want = []string{"I can do Saturday, March first.", "Does that work?"}
+		}
+		if !reflect.DeepEqual(want, voice.said) || len(times) != len(want) {
+			t.Fatalf("utterances %v timings %v", voice.said, times)
+		}
+		for i, v := range times {
+			if v.Sequence != i+1 || v.TurnID != in.ID || !v.HasAudio || !v.Played || v.Ready > v.SynthesisStart || v.SynthesisStart > v.FirstAudio || v.FirstPlay-v.FirstAudio < delay {
+				t.Fatalf("sequence %d timing %+v", i, v)
+			}
+		}
+	}
+}

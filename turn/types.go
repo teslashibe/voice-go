@@ -100,10 +100,56 @@ const (
 )
 
 // Deps are the providers a turn uses, and hooks that let a session follow it.
+// SentenceTiming reports when a piece of speech moves through the turn.
+// Each duration is measured from turn start. HasAudio and Played distinguish
+// a zero duration from an operation the sentence never reached.
+type SentenceTiming struct {
+	TurnID                                       string
+	Sequence                                     int
+	Ready, SynthesisStart, FirstAudio, FirstPlay time.Duration
+	HasAudio, Played                             bool
+}
+
+// ToolProgressState identifies the local delivery stage of an optional progress line.
+type ToolProgressState int
+
+const (
+	// ProgressReserved means speech is queued or waiting for its first media write.
+	ProgressReserved ToolProgressState = iota
+	// ProgressDelivered means the first local media write succeeded; it is not a carrier acknowledgment.
+	ProgressDelivered
+	// ProgressAbandoned means a reserved line ended without a successful media write.
+	ProgressAbandoned
+)
+
+// ToolProgress optionally adds one progress line while a tool round is pending.
+// The scheduler waits for Quiet without agent audio. Ready must be concurrency-safe;
+// it can restrict eligible rounds or require an acknowledged start line. OnState
+// distinguishes a reserved line from a successful first local audio write, so
+// applications can share a progress budget with later response preparation.
+// A result suppresses queued/synthesizing progress. Audio already started may finish.
+type ToolProgress struct {
+	Text    string
+	Quiet   time.Duration
+	Ready   func() bool
+	OnState func(ToolProgressState)
+}
+
 type Deps struct {
+	ToolProgress func([]llm.ToolCall) *ToolProgress
+
+	// OnSentenceTiming receives timings from the speaker goroutine, in order.
+	OnSentenceTiming func(SentenceTiming)
+
 	STT   stt.Transcriber
 	Model llm.Model
-	Voice tts.Voice
+	// EarlyModel is the provider's own client: the model with none of the
+	// wrappers Model may carry. An early turn (see Early) sends its first
+	// request there before it is confirmed. The answer is used only if
+	// Model, asked after the confirmation, reaches an llm.Prefetched with
+	// that same request. Nil sends nothing early.
+	EarlyModel llm.Model
+	Voice      tts.Voice
 	// Lines speaks fixed lines (fillers, tool lines, the fallback). A
 	// session passes its line cache here. Voice is used when nil.
 	Lines tts.Voice
@@ -124,6 +170,9 @@ type Deps struct {
 	// language, confidence and no-speech probability the transcriber gave.
 	// When Input.Text was set nothing was transcribed and only Text is set.
 	OnTranscribed func(tr stt.Transcript)
+	// FixedReply can return a short, tool-free response to a finalized
+	// utterance, including one that has no intelligible text.
+	FixedReply func(stt.Transcript) string
 	// OnSentence is called just before a sentence's mark is played.
 	OnSentence func(Sentence)
 	// OnToolCall is called as each tool request is sent.
@@ -160,6 +209,10 @@ type Deps struct {
 
 // Input is everything a turn needs.
 type Input struct {
+	// CanSplitFirstClause allows an early comma boundary after this prefix
+	// (without the comma). A nil function uses the default splitting rules.
+	CanSplitFirstClause func(string) bool
+
 	Utterance []int16 // the caller's speech, 16 kHz
 	// Text, when set, is the caller's words, and Utterance is not
 	// transcribed.
@@ -201,11 +254,20 @@ type Input struct {
 // Timing is how long each stage took, from the decided end of turn.
 type Timing struct {
 	Transcribed time.Duration // transcript back
-	FirstToken  time.Duration // first text or tool call from the model
+	// FirstToken is the model's own first text or tool call. An event marked
+	// llm.Event.Injected does not count, so a holding line a wrapping Model
+	// had the turn say is not taken for it. Zero when the model sent none.
+	FirstToken  time.Duration
 	FirstSpoken time.Duration // first complete sentence handed to the voice
 	FirstAudio  time.Duration // first audio from the voice
 	Done        time.Duration // all audio made
 	ToolRounds  int
+	// EarlyLead is set for an early turn (see Early) whose first answer was
+	// the one asked for early: how long before the confirmed end of turn
+	// the model was asked. It is zero when that answer was not used. The
+	// other timings of an early turn count from the confirmed end of turn,
+	// as they do for any other turn.
+	EarlyLead time.Duration
 }
 
 // Result is what happened in the turn.

@@ -13,8 +13,9 @@ var abbreviations = []string{"dr.", "mr.", "mrs.", "ms.", "st.", "sr.", "jr.", "
 // chunk may also end at a comma once it holds firstClauseMin characters, so
 // the caller hears "Sure, ..." without waiting for the whole sentence.
 type splitter struct {
-	buf     strings.Builder
-	emitted bool
+	buf                 strings.Builder
+	emitted             bool
+	canSplitFirstClause func(string) bool
 }
 
 const firstClauseMin = 12
@@ -28,6 +29,9 @@ func (s *splitter) push(delta string) []string {
 	for i := 0; i < len(text); i++ {
 		c := text[i]
 		firstClause := c == ',' && !s.emitted && len(out) == 0 && i-start >= firstClauseMin
+		if firstClause && s.canSplitFirstClause != nil {
+			firstClause = s.canSplitFirstClause(strings.TrimSpace(text[start:i]))
+		}
 		if c != '.' && c != '?' && c != '!' && !firstClause {
 			continue
 		}

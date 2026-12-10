@@ -59,6 +59,22 @@ type OpenAI struct {
 	// Zero uses DefaultResponseHeaderTimeout; a negative value waits as long
 	// as ctx allows. When HTTP is set, its own settings apply instead.
 	ResponseHeaderTimeout time.Duration
+
+	// FirstTokenTimeout is how long one Stream call may take to yield its
+	// first event (text, a tool's name or tool calls), from when Stream is
+	// called: connecting, the wait for headers and a move to the backup all
+	// count. A call that misses it is cancelled and fails with
+	// ErrFirstTokenTimeout, as Stream's error when no server had answered
+	// and as the stream's error event otherwise. The backup is not tried
+	// once it has passed, so with a backup keep ResponseHeaderTimeout below
+	// it. Zero or less sets no limit beyond ctx.
+	FirstTokenTimeout time.Duration
+	// ReplyTimeout is how long one Stream call may take for its whole
+	// answer, counted from the same moment. A call that misses it is
+	// cancelled and its stream ends with an ErrReplyTimeout error event,
+	// after whatever it had already yielded. Zero or less sets no limit
+	// beyond ctx.
+	ReplyTimeout time.Duration
 }
 
 // ReasoningStyle is how a server expects to be told about reasoning.
@@ -172,27 +188,36 @@ func (c *OpenAI) Stream(ctx context.Context, req Request) (<-chan Event, error) 
 		msgs = FillSignatures(msgs)
 	}
 	servers := c.servers()
-	resp, at, err := c.open(ctx, servers, 0, msgs, req)
+	lim := c.limits(ctx)
+	resp, at, err := c.open(lim.ctx, servers, 0, msgs, req)
 	if err != nil {
+		if late := lim.passed(); late != nil && ctx.Err() == nil {
+			err = late
+		}
+		lim.stop()
 		return nil, err
 	}
 	out := make(chan Event, 16)
 	go func() {
 		defer close(out)
+		defer lim.stop()
 		for {
-			sent, err := read(ctx, resp.Body, out)
-			if err == nil || ctx.Err() != nil {
+			sent, complete, err := read(lim.ctx, resp.Body, out, lim.token)
+			if complete {
 				return
 			}
-			if !sent && at+1 < len(servers) {
+			if err != nil && !sent && at+1 < len(servers) && lim.ctx.Err() == nil {
 				// The stream broke before its first token: try the backup.
 				var berr error
-				if resp, at, berr = c.open(ctx, servers, at+1, msgs, req); berr == nil {
+				if resp, at, berr = c.open(lim.ctx, servers, at+1, msgs, req); berr == nil {
 					continue
 				}
 				err = fmt.Errorf("%w (backup: %w)", err, berr)
 			}
-			if ctx.Err() == nil {
+			if late := lim.passed(); late != nil {
+				err = late // a time limit ended the call, not the server
+			}
+			if err != nil && ctx.Err() == nil {
 				send(ctx, out, Event{Err: err})
 			}
 			return
@@ -337,14 +362,19 @@ func failover(err error) bool {
 }
 
 // read passes one server's stream on to out and closes body. sent reports
-// whether any event was sent. It returns an error only when reading the
-// stream failed, so the caller can still try the backup; any other error
-// is sent on out.
-func read(ctx context.Context, body io.ReadCloser, out chan<- Event) (sent bool, _ error) {
+// whether any event was sent, and complete whether the stream was passed on
+// to its end (an answer it could not decode ends it with an error event).
+// It returns an error only when reading the stream failed, so the caller can
+// still try the backup. It stops, with neither, when ctx ends or inTime says
+// an event came too late: inTime is asked before each event is sent.
+func read(ctx context.Context, body io.ReadCloser, out chan<- Event, inTime func() bool) (sent, complete bool, _ error) {
 	defer body.Close()
 	emit := func(ev Event) bool {
+		if !inTime() || !send(ctx, out, ev) {
+			return false
+		}
 		sent = true
-		return send(ctx, out, ev)
+		return true
 	}
 	calls := map[int]*ToolCall{}
 	sc := bufio.NewScanner(body)
@@ -360,13 +390,13 @@ func read(ctx context.Context, body io.ReadCloser, out chan<- Event) (sent bool,
 		}
 		var ch chunk
 		if err := json.Unmarshal([]byte(data), &ch); err != nil {
-			emit(Event{Err: fmt.Errorf("llm: decode stream chunk")})
-			return
+			told := emit(Event{Err: fmt.Errorf("llm: decode stream chunk")})
+			return sent, told, nil
 		}
 		for _, choice := range ch.Choices {
 			if t := choice.Delta.Content; t != "" {
 				if !emit(Event{Text: t}) {
-					return
+					return sent, false, nil
 				}
 			}
 			for _, d := range choice.Delta.ToolCalls {
@@ -386,14 +416,17 @@ func read(ctx context.Context, body io.ReadCloser, out chan<- Event) (sent bool,
 				tc.Function.Arguments += d.Function.Arguments
 				if !named && tc.Function.Name != "" {
 					if !emit(Event{ToolStart: tc.Function.Name}) {
-						return
+						return sent, false, nil
 					}
 				}
 			}
 		}
 	}
-	if err := sc.Err(); err != nil && ctx.Err() == nil {
-		return sent, fmt.Errorf("llm: read stream: %w", err)
+	if err := sc.Err(); err != nil {
+		if ctx.Err() != nil {
+			return sent, false, nil // cut off: the tool calls so far are not whole
+		}
+		return sent, false, fmt.Errorf("llm: read stream: %w", err)
 	}
 	if len(calls) > 0 {
 		idx := make([]int, 0, len(calls))
@@ -405,9 +438,11 @@ func read(ctx context.Context, body io.ReadCloser, out chan<- Event) (sent bool,
 		for _, i := range idx {
 			list = append(list, *calls[i])
 		}
-		emit(Event{ToolCalls: list})
+		if !emit(Event{ToolCalls: list}) {
+			return sent, false, nil
+		}
 	}
-	return sent, nil
+	return sent, true, nil
 }
 
 func send(ctx context.Context, out chan<- Event, ev Event) bool {
