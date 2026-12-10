@@ -1385,7 +1385,10 @@ func (c *call) onJobDone(d jobDone) {
 	switch {
 	case j.isTurn:
 		r := *d.res
-		if r.Transcript != "" && !r.Ignored {
+		// A cut turn's transcript is what the caller said before the barge-in
+		// that cut it, so it is no sign that a caller turn followed: a cut
+		// turn leaves the pending resume alone.
+		if r.Transcript != "" && !r.Ignored && !j.cut {
 			c.resume = nil // a caller turn followed the barge-in
 		}
 		c.pendingHist = append(c.pendingHist, r)
