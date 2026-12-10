@@ -38,7 +38,7 @@ const (
 
 // Event is something that happened on a call. Times are from call start.
 // It is one of CallerTurn, BotEntry, ToolCall, ToolResult, TurnTimings,
-// ReplyHeard, BargedIn, StreamState or CallEnded.
+// ReplyHeard, BargedIn, StreamState, EarlyTurn or CallEnded.
 type Event interface{ event() }
 
 // What ended a caller's turn, for CallerTurn.EndedBy.
@@ -87,6 +87,9 @@ type CallerTurn struct {
 	// final transcript being in hand: the end-of-turn wait plus any
 	// transcription. Zero when the end of speech is not known.
 	FinalAfter time.Duration
+	// Early is set when the turn's reply was begun on an early end of turn
+	// that the final one confirmed (Config.EarlyEndOfTurn).
+	Early bool
 }
 
 // BotEntry is one sentence the agent sent to the line.
@@ -156,6 +159,31 @@ type StreamState struct {
 }
 
 func (StreamState) event() {}
+
+// EarlyTurn reports what became of a turn begun on an early end of turn
+// (Config.EarlyEndOfTurn). A used one goes on to its CallerTurn and reply;
+// a withdrawn one was cancelled before it reported, said or did anything.
+type EarlyTurn struct {
+	At   time.Duration // when the model was asked
+	Text string        // the transcript at the early end of turn
+	// Used: the final end of turn came with the same transcript and the
+	// turn went ahead.
+	Used bool
+	// Lead is how long before the final end of turn the turn was begun,
+	// for a used turn. TurnTimings' Timing.EarlyLead says whether the
+	// answer asked for then was the one used.
+	Lead time.Duration
+	// Reason says why a turn was withdrawn: "resumed" (the caller went
+	// on), "changed" (the final transcript differed), "down" (the
+	// recognizer went down), "silence" (the silence rule or the
+	// end-of-turn check ended the turn), "busy" (the agent was no longer
+	// free to answer), "held" (the call was put on hold), "failed" (the
+	// turn ended by itself before it was confirmed) or "ended" (the call
+	// did).
+	Reason string
+}
+
+func (EarlyTurn) event() {}
 
 func (CallerTurn) event()  {}
 func (BotEntry) event()    {}

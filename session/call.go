@@ -466,6 +466,8 @@ func (c *call) hold(on bool) error {
 		return nil
 	}
 	c.held = true
+	// A turn begun early, before the hold, is not the answer to give after it.
+	c.withdrawEarly("held")
 	c.dropIdleGen()
 	c.disarm(timerResume)
 	c.resume = nil

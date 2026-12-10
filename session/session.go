@@ -119,6 +119,10 @@ type job struct {
 	sayErr        error
 	sayTimer      turn.Timer // ends the wait for a Say job's marks
 	playEnd       time.Time  // when the job's audio queued so far should finish playing (guarded by call.mu)
+	withdrawn     bool       // an early turn that was cancelled before it was confirmed: its result is dropped
+	// over is set when a turn job's turn.Run has returned, before the loop
+	// hears of it: an early turn that is over cannot be confirmed.
+	over atomic.Bool
 
 	mu    sync.Mutex
 	notes map[string]turn.Sentence
@@ -158,6 +162,7 @@ type utterance struct {
 	streamWait     bool      // the silence rule fired and waits on the recognizer's end of turn (with pausing)
 	endedBy        string    // what ended the turn, for CallerTurn.EndedBy
 	voiceAt        time.Time // when the caller's speech ended, zero when unknown
+	early          bool      // its reply was begun on an early end of turn
 }
 
 type pendingTurn struct {
@@ -269,6 +274,7 @@ type call struct {
 	// Everything below belongs to the loop goroutine.
 	stream   stt.Stream  // the streaming recognizer's stream, nil without one
 	st       streamState // what it last said
+	early    *earlyTurn  // a turn begun on an early end of turn, not yet confirmed
 	det      vad.Detector
 	detErr   error
 	ep       *vad.Endpointer
@@ -456,6 +462,7 @@ func (c *call) finish(r EndReason, err error) {
 		return
 	}
 	c.finished = true
+	c.withdrawEarly("ended")
 	c.reason = r
 	if c.ending != "" && r == EndLineClosed {
 		c.reason = c.ending // the call was already ending; the caller hung up first
@@ -649,8 +656,10 @@ func (c *call) endChecked(u *utterance, d checkDone) {
 	c.det.Reset()
 	if c.stream != nil {
 		// As in finishUtterance: this audio is answered here, whatever the
-		// recognizer says about it later.
+		// recognizer says about it later, and a turn begun early on it is
+		// not the one that answers.
 		c.st.batchUntil = max(c.st.batchUntil, u.end)
+		c.withdrawEarly("silence")
 	}
 	ct := callerTurn(d.text, d.tr, c.since(u.startAt), c.since(u.endAt))
 	c.stamp(&ct, u, c.clock.Now())
@@ -761,6 +770,7 @@ func (c *call) finishUtterance(u *utterance) {
 	if c.stream != nil {
 		// Whatever the recognizer says later about this audio was answered here.
 		c.st.batchUntil = max(c.st.batchUntil, u.end)
+		c.withdrawEarly("silence")
 	}
 	pcm := c.audioBetween(u.start-preroll, u.end)
 	switch {
@@ -785,6 +795,9 @@ func (c *call) maybeCheck(u *utterance) {
 	if c.bargeInMinWords() == 0 { // voice alone interrupts
 		c.bargeIn(u, "")
 		return
+	}
+	if c.streamFollows(u) && !c.partialsHeld() {
+		return // the recognizer's partial words decide, as they arrive (streamBargeIn)
 	}
 	u.checking = true
 	u.lastCheck = c.pos
@@ -1299,6 +1312,7 @@ func (c *call) runTurn(j *job, deps turn.Deps, in turn.Input) {
 	go func() {
 		defer c.wg.Done()
 		res, err := turn.Run(j.ctx, deps, in)
+		j.over.Store(true)
 		c.send(jobDone{job: j, res: &res, err: err})
 	}()
 }
@@ -1308,7 +1322,7 @@ func (c *call) turnDeps(j *job, t pendingTurn, in turn.Input) turn.Deps {
 	utt := t.utt
 	ignored := false
 	deps := turn.Deps{
-		STT: cfg.STT, Model: cfg.Model, Voice: cfg.Voice, Lines: cfg.Lines, Tools: cfg.Tools,
+		STT: cfg.STT, Model: cfg.Model, EarlyModel: cfg.EarlyModel, Voice: cfg.Voice, Lines: cfg.Lines, Tools: cfg.Tools,
 		Play: c.player(j), Clock: c.clock, WaitFillers: c.picker, ToolProgress: cfg.ToolProgress,
 		OnTranscribed: func(tr stt.Transcript) {
 			if t.reported {
@@ -1436,6 +1450,17 @@ func (c *call) onEvent(e any) {
 
 func (c *call) onJobDone(d jobDone) {
 	j := d.job
+	if j.withdrawn {
+		return // an early turn the caller's next words cancelled: nothing of it is kept
+	}
+	if et := c.early; et != nil && et.job == j {
+		// The early turn ended by itself before it was confirmed: it did
+		// nothing, and the final end of turn starts afresh.
+		c.early = nil
+		j.withdrawn = true
+		c.observe(EarlyTurn{At: c.since(et.at), Text: et.text, Reason: "failed"})
+		return
+	}
 	if c.job == j {
 		c.job = nil
 		c.lastInterr = j.interruptible
@@ -1597,6 +1622,7 @@ func (c *call) end(reason EndReason, msg string) {
 		return
 	}
 	c.ending = reason
+	c.withdrawEarly("ended")
 	c.dropIdleGen()
 	c.disarm(timerIdle)
 	c.disarm(timerSilence)
