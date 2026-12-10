@@ -13,6 +13,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -70,8 +71,12 @@ const DefaultTimeoutPerAudioSecond = 100 * time.Millisecond
 const DefaultRetries = 1
 
 // ErrTimeout means a request was given up because its answer had not come
-// within the request timeout. Test with errors.Is.
+// within the request timeout, or a whole Transcribe call because it had not
+// finished within OpenAI.TotalTimeout. Test with errors.Is.
 var ErrTimeout = errors.New("stt: no answer in time")
+
+// errTotalTimeout is why a call's context ended when TotalTimeout ran out.
+var errTotalTimeout = errors.New("stt: whole call timeout")
 
 // OpenAI calls an OpenAI-style /audio/transcriptions endpoint, as served by
 // vLLM for Qwen3-ASR.
@@ -80,7 +85,8 @@ var ErrTimeout = errors.New("stt: no answer in time")
 // plus TimeoutPerAudioSecond for each second of audio, and a request that
 // timed out, could not connect, or was answered 429 or 5xx is sent again,
 // Retries times. The zero values give DefaultTimeout,
-// DefaultTimeoutPerAudioSecond and DefaultRetries.
+// DefaultTimeoutPerAudioSecond and DefaultRetries. TotalTimeout bounds the
+// whole call, every retry included.
 type OpenAI struct {
 	BaseURL string // ends in /v1
 	Model   string
@@ -96,6 +102,22 @@ type OpenAI struct {
 	// Retries is how many more times a failed request worth retrying is
 	// sent. Zero uses DefaultRetries; a negative value sends no retry.
 	Retries int
+	// TotalTimeout is how long one Transcribe call may take in all, every
+	// retry included, plus TimeoutPerAudioSecond for each second of audio
+	// as for Timeout. When it runs out the request in progress is given up,
+	// no other is sent, and the call fails with ErrTimeout. Zero or less
+	// sets no limit beyond each request's own timeout and ctx.
+	TotalTimeout time.Duration
+	// Prompt, when set, is sent as the request's prompt field: words that
+	// steer the model toward names and terms it would otherwise mishear, on
+	// servers that take one. If the server refuses a request that carries
+	// it (400, 413 or 422, as vLLM answers a field it does not take), the
+	// same request is sent again at once without it, which does not count
+	// toward Retries. When that one is answered, the prompt was what the
+	// server refused, and no client in this process sends one to that
+	// BaseURL and Model again (PromptRefused says so): a server that takes
+	// no prompt never costs a caller's words.
+	Prompt string
 	// VerboseJSON asks for response_format=verbose_json, OpenAI's longer
 	// answer that also names the detected language and scores each segment,
 	// read into Transcript.Language, Confidence and NoSpeechProb. Leave it off for servers that refuse that
@@ -108,11 +130,67 @@ var _ Transcriber = (*OpenAI)(nil)
 
 // Transcribe sends the utterance as a 16 kHz mono WAV.
 func (c *OpenAI) Transcribe(ctx context.Context, pcm16k []int16, lang string) (Transcript, error) {
-	var body bytes.Buffer
-	w := multipart.NewWriter(&body)
+	prompt := c.Prompt
+	if c.PromptRefused() {
+		prompt = ""
+	}
+	body, contentType, err := c.form(pcm16k, lang, prompt)
+	if err != nil {
+		return Transcript{}, err
+	}
+	retries := c.Retries
+	switch {
+	case retries == 0:
+		retries = DefaultRetries
+	case retries < 0:
+		retries = 0
+	}
+	wait := c.wait(len(pcm16k))
+	// cctx is the whole call's context: ctx, ended when TotalTimeout runs out.
+	cctx, total := ctx, c.total(len(pcm16k))
+	if total > 0 {
+		var cancel context.CancelFunc
+		cctx, cancel = context.WithTimeoutCause(ctx, total, errTotalTimeout)
+		defer cancel()
+	}
+	for attempt := 0; ; attempt++ {
+		tr, err := c.send(cctx, body, contentType, wait)
+		if prompt != "" && refusesPrompt(err) {
+			// The server would not take the request as sent. The same
+			// request goes again at once without the prompt, and when that
+			// one is answered the prompt was what it refused.
+			prompt = ""
+			if body, contentType, err = c.form(pcm16k, lang, ""); err != nil {
+				return Transcript{}, err
+			}
+			if tr, err = c.send(cctx, body, contentType, wait); err == nil {
+				promptRefused.Store(promptKey{c.BaseURL, c.Model}, struct{}{})
+			}
+		}
+		if err == nil {
+			tr.LanguageDetected = lang == "" && tr.Language != ""
+			return tr, nil
+		}
+		if total > 0 && ctx.Err() == nil && context.Cause(cctx) == errTotalTimeout {
+			return Transcript{}, fmt.Errorf("%w (%s for the whole call)", ErrTimeout, total)
+		}
+		if attempt >= retries || ctx.Err() != nil || !retryable(err) {
+			return tr, err
+		}
+	}
+}
+
+// form is the request's multipart body and its content type. An empty
+// prompt sends no prompt field.
+func (c *OpenAI) form(pcm16k []int16, lang, prompt string) (body []byte, contentType string, err error) {
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
 	_ = w.WriteField("model", c.Model)
 	if lang != "" {
 		_ = w.WriteField("language", lang)
+	}
+	if prompt != "" {
+		_ = w.WriteField("prompt", prompt)
 	}
 	// Greedy decoding, and an output cap well above speech (about 6 tokens a
 	// second): on windows with long silence Qwen3-ASR sometimes loops, and
@@ -124,31 +202,54 @@ func (c *OpenAI) Transcribe(ctx context.Context, pcm16k []int16, lang string) (T
 	}
 	part, err := w.CreateFormFile("file", "utterance.wav")
 	if err != nil {
-		return Transcript{}, err
+		return nil, "", err
 	}
 	if err := WriteWAV(part, pcm16k, 16000); err != nil {
-		return Transcript{}, err
+		return nil, "", err
 	}
 	if err := w.Close(); err != nil {
-		return Transcript{}, err
+		return nil, "", err
 	}
-	retries := c.Retries
+	return buf.Bytes(), w.FormDataContentType(), nil
+}
+
+// promptRefused holds, for the life of the process, each server and model
+// that refused a request with a prompt and then answered it without one.
+var promptRefused sync.Map // promptKey to struct{}
+
+type promptKey struct{ baseURL, model string }
+
+// PromptRefused reports whether the server at BaseURL refused Prompt for
+// Model, so that no client in this process sends it a prompt any more.
+func (c *OpenAI) PromptRefused() bool {
+	_, refused := promptRefused.Load(promptKey{c.BaseURL, c.Model})
+	return refused
+}
+
+// refusesPrompt reports whether err is a status that says the server would
+// not take the request as it was sent, rather than that it failed to answer.
+func refusesPrompt(err error) bool {
+	var se *statusError
+	if !errors.As(err, &se) {
+		return false
+	}
+	return se.code == http.StatusBadRequest || se.code == http.StatusRequestEntityTooLarge || se.code == http.StatusUnprocessableEntity
+}
+
+// total is how long the whole call for n samples of 16 kHz audio may take,
+// or 0 for no limit.
+func (c *OpenAI) total(n int) time.Duration {
+	if c.TotalTimeout <= 0 {
+		return 0
+	}
+	per := c.TimeoutPerAudioSecond
 	switch {
-	case retries == 0:
-		retries = DefaultRetries
-	case retries < 0:
-		retries = 0
+	case per == 0:
+		per = DefaultTimeoutPerAudioSecond
+	case per < 0:
+		per = 0
 	}
-	wait := c.wait(len(pcm16k))
-	for attempt := 0; ; attempt++ {
-		tr, err := c.send(ctx, body.Bytes(), w.FormDataContentType(), wait)
-		if err == nil {
-			tr.LanguageDetected = lang == "" && tr.Language != ""
-		}
-		if err == nil || attempt >= retries || ctx.Err() != nil || !retryable(err) {
-			return tr, err
-		}
-	}
+	return c.TotalTimeout + time.Duration(int64(per)*int64(n)/16000)
 }
 
 // wait is how long the request for n samples of 16 kHz audio may take, or
