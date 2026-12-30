@@ -11,9 +11,10 @@ import (
 
 // Defaults for OutboundConfig fields left at zero.
 const (
-	DefaultSilentPickupAfter = 3500 * time.Millisecond
-	DefaultBeepWait          = 1000 * time.Millisecond
-	DefaultScreenerWait      = 25 * time.Second
+	DefaultSilentPickupAfter    = 3500 * time.Millisecond
+	DefaultSilentVoicemailAfter = 3000 * time.Millisecond
+	DefaultBeepWait             = 1000 * time.Millisecond
+	DefaultScreenerWait         = 25 * time.Second
 	// outboundPoll is how soon a call-start timer looks again when the
 	// line is busy as it fires: callee speech under way or not yet
 	// transcribed, or the agent speaking. It looks for at most one more
@@ -53,7 +54,7 @@ type OutboundConfig struct {
 	SilentPickupAfter time.Duration
 	// SilentVoicemailAfter is how long after FirstMessage is heard with no callee
 	// speech before VoicemailMessage is spoken and the call ends with EndVoicemail
-	// (0 disables silent-pickup voicemail; e.g. 3000ms for Cierra). It counts
+	// (default 3000ms when VoicemailMessage is non-empty). It counts
 	// from the moment the first message has been heard in full, and noise
 	// (see SilentPickupAfter) does not start it over or cancel it.
 	SilentVoicemailAfter time.Duration
@@ -68,10 +69,10 @@ type OutboundConfig struct {
 	// waiting for a beep and without speaking.
 	VoicemailMessage string
 	// ScreenerLine is spoken when ClassifyTurn returns OutboundScreener.
-	// Empty: nothing is said to the screener, and the call does not wait
-	// in silence for ScreenerWait; it goes on as after a silent pickup, with
-	// FirstMessage (or the model's greeting) and voicemail still watched
-	// for. ScreenerWait is then not used.
+	// Empty speaks FirstMessage (or the model's greeting) in
+	// outboundScreenerReply instead, then waits ScreenerWait in silence
+	// (with idle reprompts suppressed) for a human or voicemail before
+	// hanging up with EndSilenceTimeout.
 	ScreenerLine string
 	// ScreenerFollowup is spoken when a human answers after ScreenerLine,
 	// before normal conversation resumes.
@@ -87,6 +88,9 @@ type OutboundConfig struct {
 func (o *OutboundConfig) defaults() {
 	if o.WaitForCallee && o.SilentPickupAfter == 0 {
 		o.SilentPickupAfter = DefaultSilentPickupAfter
+	}
+	if o.SilentVoicemailAfter == 0 && strings.TrimSpace(o.VoicemailMessage) != "" {
+		o.SilentVoicemailAfter = DefaultSilentVoicemailAfter
 	}
 	if o.BeepWait == 0 {
 		o.BeepWait = DefaultBeepWait
@@ -318,9 +322,9 @@ func (c *call) toVoicemail() {
 }
 
 // toScreener stops whatever the agent was saying and answers the
-// screener with ScreenerLine. With no line, nothing is said to it: the
-// call goes on as after a silent pickup, which watches for voicemail and
-// hands a person to the model, rather than waiting in silence.
+// screener with ScreenerLine (or FirstMessage when ScreenerLine is
+// empty), then waits up to ScreenerWait in outboundScreenerReply
+// (suppressing idle reprompts) for a human or voicemail.
 func (c *call) toScreener() {
 	ob := c.cfg.Outbound
 	c.stopAgentForOutbound()
@@ -328,14 +332,12 @@ func (c *call) toScreener() {
 	// has answered, so it must not fire while the screener's question is
 	// still playing and start the first message over it.
 	c.disarm(timerOutbound)
+	c.ob.phase = outboundScreenerReply
+	c.ob.screenerWaitArmed = false
 	if strings.TrimSpace(ob.ScreenerLine) == "" {
-		c.ob.calleeSpoke, c.ob.silentVMArmed = false, false
-		c.ob.phase = outboundOpening
 		c.startFirstMessage()
 		return
 	}
-	c.ob.phase = outboundScreenerReply
-	c.ob.screenerWaitArmed = false
 	c.job = c.startLine(ob.ScreenerLine, EntrySay, false)
 }
 
@@ -379,10 +381,14 @@ func (c *call) afterOutbound(idleAgent *bool) {
 			}
 		}
 	case outboundScreenerReply:
-		if *idleAgent && !c.ob.screenerWaitArmed && !c.outboundBusy() {
+		if *idleAgent && c.firstPrefix == nil && !c.ob.screenerWaitArmed && !c.outboundBusy() {
 			c.ob.screenerWaitArmed = true
-			if ob.ScreenerWait > 0 {
-				c.armOutbound(ob.ScreenerWait)
+			wait := ob.ScreenerWait
+			if strings.TrimSpace(ob.ScreenerLine) == "" && (c.cfg.FirstMessage != "" || c.cfg.FirstMessageFromModel) && wait > 0 && wait <= time.Second {
+				wait = DefaultScreenerWait
+			}
+			if wait > 0 {
+				c.armOutbound(wait)
 			}
 		}
 	case outboundScreenerFollowup:
