@@ -352,3 +352,120 @@ func TestClientCreateCallErrors(t *testing.T) {
 		})
 	}
 }
+
+// Zero ring_timeout and time_limit are left out, so Plivo's defaults apply
+// (120 s of ringing, a 4 h call from the answer); the methods default to
+// POST; hangup_method is not sent without hangup_url.
+func TestClientCreateCallZeroTimeoutsAndMethodDefaults(t *testing.T) {
+	base := CreateCallRequest{From: "+15551000001", To: "+15552000002", AnswerURL: "https://example.com/plivo/answer"}
+	for _, tc := range []struct {
+		name   string
+		req    CreateCallRequest
+		want   map[string]any
+		absent []string
+	}{
+		{
+			name:   "zero timeouts left to Plivo",
+			req:    base,
+			want:   map[string]any{"answer_method": "POST"},
+			absent: []string{"ring_timeout", "time_limit", "hangup_url", "hangup_method"},
+		},
+		{
+			name: "set timeouts are sent",
+			req:  CreateCallRequest{From: base.From, To: base.To, AnswerURL: base.AnswerURL, RingTimeout: 30, TimeLimit: 600},
+			want: map[string]any{"ring_timeout": float64(30), "time_limit": float64(600)},
+		},
+		{
+			name: "hangup_url defaults its method to POST",
+			req:  CreateCallRequest{From: base.From, To: base.To, AnswerURL: base.AnswerURL, HangupURL: "https://example.com/plivo/hangup"},
+			want: map[string]any{"hangup_url": "https://example.com/plivo/hangup", "hangup_method": "POST"},
+		},
+		{
+			name: "hangup method can be GET",
+			req:  CreateCallRequest{From: base.From, To: base.To, AnswerURL: base.AnswerURL, HangupURL: "https://example.com/plivo/hangup", HangupMethod: "GET"},
+			want: map[string]any{"hangup_method": "GET"},
+		},
+		{
+			name:   "a hangup method without a hangup URL is not sent",
+			req:    CreateCallRequest{From: base.From, To: base.To, AnswerURL: base.AnswerURL, HangupMethod: "POST"},
+			want:   map[string]any{"answer_method": "POST"},
+			absent: []string{"hangup_url", "hangup_method"},
+		},
+		{
+			name:   "a blank hangup URL counts as none",
+			req:    CreateCallRequest{From: base.From, To: base.To, AnswerURL: base.AnswerURL, HangupURL: "  ", HangupMethod: "GET"},
+			want:   map[string]any{"answer_method": "POST"},
+			absent: []string{"hangup_url", "hangup_method"},
+		},
+		{
+			name: "answer method can be GET",
+			req:  CreateCallRequest{From: base.From, To: base.To, AnswerURL: base.AnswerURL, AnswerMethod: "GET"},
+			want: map[string]any{"answer_method": "GET"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakePlivo{status: http.StatusCreated, reply: `{"request_uuid":"req-1"}`}
+			c := newTestClient(t, f)
+			if _, err := c.CreateCall(context.Background(), tc.req); err != nil {
+				t.Fatal(err)
+			}
+			rs := f.requests()
+			if len(rs) != 1 {
+				t.Fatalf("%d requests", len(rs))
+			}
+			for k, want := range tc.want {
+				if got := rs[0].body[k]; got != want {
+					t.Errorf("body[%q] = %v, want %v", k, got, want)
+				}
+			}
+			for _, k := range tc.absent {
+				if _, ok := rs[0].body[k]; ok {
+					t.Errorf("body[%q] = %v, want it left out", k, rs[0].body[k])
+				}
+			}
+		})
+	}
+}
+
+// Neither the auth token nor the auth ID appears in an error, whether
+// Plivo's answer carries one or the request never got there.
+func TestClientErrorsCarryNoCredentials(t *testing.T) {
+	// Plivo's error text echoes both.
+	f := &fakePlivo{status: http.StatusForbidden, reply: `{"error":"account ` + testAuthID + ` with token ` + testAuthToken + ` is locked"}`}
+	c := newTestClient(t, f)
+	_, err := c.CreateCall(context.Background(), CreateCallRequest{
+		From: "+15551000001", To: "+15552000002", AnswerURL: "https://example.com/plivo/answer",
+	})
+	if err == nil {
+		t.Fatal("want an error")
+	}
+	for _, secret := range []string{testAuthToken, testAuthID} {
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("%q in error %q", secret, err)
+		}
+	}
+	if !strings.Contains(err.Error(), "is locked") {
+		t.Fatalf("the rest of Plivo's message is kept: %q", err)
+	}
+
+	// A request that cannot be sent: its URL carries the auth ID.
+	srv := httptest.NewServer(f)
+	url := srv.URL
+	srv.Close()
+	c = &Client{AuthID: testAuthID, AuthToken: testAuthToken, BaseURL: url}
+	_, err = c.CreateCall(context.Background(), CreateCallRequest{
+		From: "+15551000001", To: "+15552000002", AnswerURL: "https://example.com/plivo/answer",
+	})
+	if err == nil {
+		t.Fatal("want an error")
+	}
+	if strings.Contains(err.Error(), testAuthID) || strings.Contains(err.Error(), testAuthToken) {
+		t.Fatalf("credentials in transport error %q", err)
+	}
+	if !strings.Contains(err.Error(), "create call") || !strings.Contains(err.Error(), "[redacted]") {
+		t.Fatalf("error %q lost its operation or its redacted URL", err)
+	}
+	if err := c.Hangup(context.Background(), "call-uuid-1"); err == nil || strings.Contains(err.Error(), testAuthID) {
+		t.Fatalf("hangup error %q", err)
+	}
+}

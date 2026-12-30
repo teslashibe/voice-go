@@ -98,7 +98,6 @@ func (c *call) onStream(e stt.StreamEvent) {
 		}
 		if !st.open || st.turn != e.Turn {
 			st.open, st.turn, st.ended, st.turnStart = true, e.Turn, false, e.Start
-			c.onOutboundSpeechStart()
 		}
 		switch e.Kind {
 		case stt.StreamEarlyEndOfTurn:

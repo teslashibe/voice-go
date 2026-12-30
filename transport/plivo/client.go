@@ -42,15 +42,24 @@ type TransferRequest struct {
 
 // CreateCallRequest originates an outbound call via Plivo
 // (POST /v1/Account/{auth_id}/Call/).
+//
+// Zero RingTimeout and TimeLimit are left out, so Plivo's own defaults
+// apply: ring_timeout 120 seconds (then the call is cancelled, unanswered)
+// and time_limit 14400 seconds (4 hours, counted from the answer). Both
+// are far above what a session.OutboundConfig call-start needs with its
+// defaults (a 3.5 s silent wait, a first message, a 3 s silent-voicemail
+// wait and a voicemail message, about 15 s in all), so a host setting
+// TimeLimit for an outbound campaign should keep at least that much
+// headroom; the session's own MaxDuration is the finer bound.
 type CreateCallRequest struct {
 	From         string            `json:"from"`
 	To           string            `json:"to"`
 	AnswerURL    string            `json:"answer_url"`
-	AnswerMethod string            `json:"answer_method,omitempty"`
+	AnswerMethod string            `json:"answer_method,omitempty"` // POST when empty
 	HangupURL    string            `json:"hangup_url,omitempty"`
-	HangupMethod string            `json:"hangup_method,omitempty"`
-	RingTimeout  int               `json:"ring_timeout,omitempty"`
-	TimeLimit    int               `json:"time_limit,omitempty"`
+	HangupMethod string            `json:"hangup_method,omitempty"` // POST when HangupURL is set; not sent without one
+	RingTimeout  int               `json:"ring_timeout,omitempty"`  // seconds
+	TimeLimit    int               `json:"time_limit,omitempty"`    // seconds
 	SipHeaders   map[string]string `json:"sip_headers,omitempty"`
 }
 
@@ -96,6 +105,11 @@ func (c *Client) CreateCall(ctx context.Context, req CreateCallRequest) (CreateC
 		if err := checkMethod(m); err != nil {
 			return CreateCallResponse{}, fmt.Errorf("plivo: create call: %w", err)
 		}
+	}
+	// hangup_method goes with hangup_url: without one it is left out,
+	// not sent for Plivo to reject.
+	if strings.TrimSpace(req.HangupURL) == "" {
+		req.HangupURL, req.HangupMethod = "", ""
 	}
 	if req.RingTimeout < 0 {
 		return CreateCallResponse{}, errors.New("plivo: create call: ring_timeout is negative")
@@ -281,10 +295,13 @@ func apiMessage(data []byte) string {
 	return s
 }
 
-// redact removes the auth token from text that ends up in an error.
+// redact takes the credentials out of text that ends up in an error:
+// the auth token, and the auth ID that every request's URL is built on.
 func (c *Client) redact(s string) string {
-	if c.AuthToken == "" {
-		return s
+	for _, secret := range []string{c.AuthToken, c.AuthID} {
+		if secret != "" {
+			s = strings.ReplaceAll(s, secret, "[redacted]")
+		}
 	}
-	return strings.ReplaceAll(s, c.AuthToken, "[redacted]")
+	return s
 }
