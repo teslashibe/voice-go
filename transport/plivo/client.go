@@ -40,15 +40,81 @@ type TransferRequest struct {
 	BLegMethod string `json:"bleg_method,omitempty"`
 }
 
+// CreateCallRequest originates an outbound call via Plivo
+// (POST /v1/Account/{auth_id}/Call/).
+type CreateCallRequest struct {
+	From         string            `json:"from"`
+	To           string            `json:"to"`
+	AnswerURL    string            `json:"answer_url"`
+	AnswerMethod string            `json:"answer_method,omitempty"`
+	HangupURL    string            `json:"hangup_url,omitempty"`
+	HangupMethod string            `json:"hangup_method,omitempty"`
+	RingTimeout  int               `json:"ring_timeout,omitempty"`
+	TimeLimit    int               `json:"time_limit,omitempty"`
+	SipHeaders   map[string]string `json:"sip_headers,omitempty"`
+}
+
+// CreateCallResponse is Plivo's response when originating an outbound call.
+type CreateCallResponse struct {
+	Message     string `json:"message"`
+	RequestUUID string `json:"request_uuid"`
+	APIID       string `json:"api_id"`
+}
+
 // APIError is a non-2xx answer from Plivo.
 type APIError struct {
-	Op      string // "transfer", "hangup" or "stop streams"
+	Op      string // "create call", "transfer", "hangup" or "stop streams"
 	Status  int
 	Message string // Plivo's error or message field, or the start of the body
 }
 
 func (e *APIError) Error() string {
 	return fmt.Sprintf("plivo: %s: HTTP %d: %s", e.Op, e.Status, e.Message)
+}
+
+// StatusCode returns the HTTP status code from Plivo's response.
+func (e *APIError) StatusCode() int { return e.Status }
+
+// CreateCall originates an outbound call (POST /v1/Account/{auth_id}/Call/).
+func (c *Client) CreateCall(ctx context.Context, req CreateCallRequest) (CreateCallResponse, error) {
+	if strings.TrimSpace(req.From) == "" {
+		return CreateCallResponse{}, errors.New("plivo: create call: missing from")
+	}
+	if strings.TrimSpace(req.To) == "" {
+		return CreateCallResponse{}, errors.New("plivo: create call: missing to")
+	}
+	if strings.TrimSpace(req.AnswerURL) == "" {
+		return CreateCallResponse{}, errors.New("plivo: create call: missing answer_url")
+	}
+	if req.AnswerMethod == "" {
+		req.AnswerMethod = http.MethodPost
+	}
+	if req.HangupURL != "" && req.HangupMethod == "" {
+		req.HangupMethod = http.MethodPost
+	}
+	for _, m := range []string{req.AnswerMethod, req.HangupMethod} {
+		if err := checkMethod(m); err != nil {
+			return CreateCallResponse{}, fmt.Errorf("plivo: create call: %w", err)
+		}
+	}
+	if req.RingTimeout < 0 {
+		return CreateCallResponse{}, errors.New("plivo: create call: ring_timeout is negative")
+	}
+	if req.TimeLimit < 0 {
+		return CreateCallResponse{}, errors.New("plivo: create call: time_limit is negative")
+	}
+	data, err := c.doPath(ctx, "create call", http.MethodPost, "", req)
+	if err != nil {
+		return CreateCallResponse{}, err
+	}
+	var out CreateCallResponse
+	if err := json.Unmarshal(data, &out); err != nil {
+		return CreateCallResponse{}, fmt.Errorf("plivo: create call: decode response: %w", err)
+	}
+	if strings.TrimSpace(out.RequestUUID) == "" {
+		return CreateCallResponse{}, errors.New("plivo: create call: missing request_uuid in response")
+	}
+	return out, nil
 }
 
 // Transfer moves a live call to the XML at the given URLs
@@ -136,29 +202,34 @@ func (c *Client) do(ctx context.Context, op, method, callUUID, suffix string, bo
 	if !validID(strings.TrimSpace(callUUID)) || callUUID != strings.TrimSpace(callUUID) {
 		return fmt.Errorf("%w (%s)", ErrBadCallUUID, op)
 	}
+	_, err := c.doPath(ctx, op, method, callUUID+"/"+suffix, body)
+	return err
+}
+
+func (c *Client) doPath(ctx context.Context, op, method, pathSuffix string, body any) ([]byte, error) {
 	if !validID(c.AuthID) {
-		return fmt.Errorf("plivo: %s: missing or malformed auth ID", op)
+		return nil, fmt.Errorf("plivo: %s: missing or malformed auth ID", op)
 	}
 	if c.AuthToken == "" {
-		return fmt.Errorf("plivo: %s: missing auth token", op)
+		return nil, fmt.Errorf("plivo: %s: missing auth token", op)
 	}
 	base := c.BaseURL
 	if base == "" {
 		base = DefaultBaseURL
 	}
-	u := strings.TrimRight(base, "/") + "/v1/Account/" + c.AuthID + "/Call/" + callUUID + "/" + suffix
+	u := strings.TrimRight(base, "/") + "/v1/Account/" + c.AuthID + "/Call/" + pathSuffix
 
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		rd = bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, u, rd)
 	if err != nil {
-		return fmt.Errorf("plivo: %s: %w", op, err)
+		return nil, fmt.Errorf("plivo: %s: %w", op, err)
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -173,14 +244,14 @@ func (c *Client) do(ctx context.Context, op, method, callUUID, suffix string, bo
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return fmt.Errorf("plivo: %s: %s", op, c.redact(err.Error()))
+		return nil, fmt.Errorf("plivo: %s: %s", op, c.redact(err.Error()))
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		return nil
+		return data, nil
 	}
-	return &APIError{Op: op, Status: resp.StatusCode, Message: c.redact(apiMessage(data))}
+	return nil, &APIError{Op: op, Status: resp.StatusCode, Message: c.redact(apiMessage(data))}
 }
 
 // apiMessage pulls Plivo's error text out of a response body.

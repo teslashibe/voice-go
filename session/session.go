@@ -230,6 +230,7 @@ const (
 	timerClosing
 	timerResume
 	timerLongSpeech
+	timerOutbound
 	numTimers
 )
 
@@ -318,6 +319,7 @@ type call struct {
 	says       []*job
 	sayWait    map[string]*job // Say marks not yet heard
 	droppedSay map[string]bool // Say marks dropped before their job finished
+	ob         outboundState
 
 	held     bool // Hold: no new turns or fixed lines until Resume or Release
 	ending   EndReason
@@ -378,15 +380,7 @@ func (c *call) run(ctx context.Context) (EndReason, error) {
 	if c.cfg.Prefill {
 		c.prefill()
 	}
-	switch {
-	case c.cfg.FirstMessageFromModel:
-		c.startOpening()
-	case c.cfg.FirstMessage != "":
-		c.job = c.startLine(c.cfg.FirstMessage, EntryFirst, c.cfg.FirstMessageInterruptible)
-		if c.cfg.FirstMessageSuffix != nil {
-			c.firstPrefix = c.job
-		}
-	}
+	c.initOutbound()
 	inbound, played, done := c.line.Inbound(), c.line.Played(), c.line.Done()
 	// LineGone closes the moment the line's Done does, even while the loop
 	// is busy or waiting on a tool to finish.
@@ -663,6 +657,9 @@ func (c *call) endChecked(u *utterance, d checkDone) {
 	}
 	ct := callerTurn(d.text, d.tr, c.since(u.startAt), c.since(u.endAt))
 	c.stamp(&ct, u, c.clock.Now())
+	if c.onOutboundTurn(u, ct, d.text, d.tr, nil) {
+		return
+	}
 	if c.ignoredText(d.text, d.tr.Confidence) {
 		ct.Ignored = true
 		c.observe(ct)
@@ -703,6 +700,7 @@ func (c *call) audioBetween(a, b time.Duration) []int16 {
 }
 
 func (c *call) onSpeechStart(at time.Duration) {
+	c.onOutboundSpeechStart()
 	if u := c.utt; u != nil {
 		if u.pausing { // the caller went on after a pause the hook, or the recognizer, called unfinished
 			u.pausing = false
@@ -775,6 +773,8 @@ func (c *call) finishUtterance(u *utterance) {
 	pcm := c.audioBetween(u.start-preroll, u.end)
 	switch {
 	case c.ending != "":
+	case c.outboundActive():
+		c.transcribe(u, pcm, true)
 	case u.bargedIn, u.mode == uttQuiet && !c.agentActive():
 		c.startTurn(pendingTurn{audio: pcm, utt: u})
 	default:
@@ -1496,7 +1496,7 @@ func (c *call) onJobDone(d jobDone) {
 			c.pendingHist = append(c.pendingHist, turn.Result{Cancelled: j.cut || len(d.sents) < len(j.sentences),
 				Messages: []llm.Message{{Role: "assistant", Content: j.text}}, Sentences: d.sents})
 		}
-		if j.kind == EntrySay {
+		if j.kind == EntrySay && (j.say != nil || j.resay != nil || slices.Contains(c.says, j)) {
 			c.sayFinished(j, d.sents)
 			if r := j.resay; r != nil {
 				j.resay = nil
@@ -1547,6 +1547,9 @@ func (c *call) onTranscript(d sttDone) {
 			c.job = c.startLine(text, EntryResume, true)
 			return
 		}
+	}
+	if c.onOutboundTurn(u, ct, d.text, d.tr, d.err) {
+		return
 	}
 	switch {
 	case c.ending != "", d.err != nil, !c.meaningful(d.text):
@@ -1612,6 +1615,8 @@ func (c *call) onTimer(k timerKind) {
 		if c.resume != nil {
 			c.resume.due = true
 		}
+	case timerOutbound:
+		c.onOutboundTimer()
 	}
 }
 
@@ -1627,6 +1632,7 @@ func (c *call) end(reason EndReason, msg string) {
 	c.disarm(timerIdle)
 	c.disarm(timerSilence)
 	c.disarm(timerResume)
+	c.disarm(timerOutbound)
 	c.resume = nil
 	if c.agentActive() {
 		if j := c.job; j != nil {
@@ -1676,6 +1682,7 @@ func (c *call) after() {
 		c.mu.Unlock()
 	}
 	idleAgent := c.job == nil && c.outstanding() == 0 && len(c.says) == 0 && c.idleGen == nil
+	c.afterOutbound(&idleAgent)
 	if c.ending == "" && !c.held && idleAgent && len(c.queued) > 0 && c.utt == nil && c.sttPending == 0 && c.next == nil {
 		q := strings.Join(c.queued, " ")
 		c.queued = nil
@@ -1698,7 +1705,7 @@ func (c *call) after() {
 		c.finish(c.ending, nil)
 		return
 	}
-	q := c.ending == "" && !c.held && idleAgent && c.utt == nil && !c.ep.Speaking() && c.sttPending == 0 &&
+	q := c.ending == "" && !c.held && !c.outboundSuppressIdle() && idleAgent && c.utt == nil && !c.ep.Speaking() && c.sttPending == 0 &&
 		c.next == nil && len(c.queued) == 0
 	if q == c.quiet {
 		return

@@ -98,6 +98,7 @@ func (c *call) onStream(e stt.StreamEvent) {
 		}
 		if !st.open || st.turn != e.Turn {
 			st.open, st.turn, st.ended, st.turnStart = true, e.Turn, false, e.Start
+			c.onOutboundSpeechStart()
 		}
 		switch e.Kind {
 		case stt.StreamEarlyEndOfTurn:
@@ -199,6 +200,8 @@ func (c *call) endByStream(u *utterance, e stt.StreamEvent) {
 	pcm := c.audioBetween(u.start-preroll, u.end)
 	switch {
 	case c.ending != "":
+	case c.outboundActive():
+		c.transcribeWith(u, pcm, true, &tr)
 	case u.bargedIn, u.mode == uttQuiet && !c.agentActive():
 		c.startTurn(pendingTurn{audio: pcm, utt: u, streamed: &tr})
 	default:
@@ -254,7 +257,7 @@ func (c *call) onEarlyEnd(e stt.StreamEvent) {
 	if !c.cfg.EarlyEndOfTurn || c.cfg.EarlyModel == nil || text == "" || u == nil || !c.streamFollows(u) {
 		return
 	}
-	if u.mode != uttQuiet || u.bargedIn || c.agentActive() || c.ending != "" || c.held || c.job != nil ||
+	if u.mode != uttQuiet || u.bargedIn || c.agentActive() || c.ending != "" || c.held || c.outboundActive() || c.job != nil ||
 		c.next != nil || len(c.queued) > 0 || c.sttPending > 0 || c.ijReq != nil || c.resume != nil {
 		return // only a plain turn into quiet is begun early
 	}

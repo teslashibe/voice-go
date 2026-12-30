@@ -222,3 +222,133 @@ func TestClientHandOffTransfersThenStopsStream(t *testing.T) {
 		t.Fatalf("%d requests after failed transfer", n)
 	}
 }
+
+func TestClientCreateCallHappyPath(t *testing.T) {
+	f := &fakePlivo{
+		status: http.StatusCreated,
+		reply:  `{"message":"call fired","request_uuid":"req-uuid-123","api_id":"api-456"}`,
+	}
+	c := newTestClient(t, f)
+	resp, err := c.CreateCall(context.Background(), CreateCallRequest{
+		From:        "+15551000001",
+		To:          "+15552000002",
+		AnswerURL:   "https://example.com/plivo/answer",
+		HangupURL:   "https://example.com/plivo/hangup",
+		RingTimeout: 30,
+		TimeLimit:   600,
+		SipHeaders:  map[string]string{"X-PH-CallToken": "tok1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.RequestUUID != "req-uuid-123" || resp.APIID != "api-456" || resp.Message != "call fired" {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+	rs := f.requests()
+	if len(rs) != 1 {
+		t.Fatalf("%d requests", len(rs))
+	}
+	r := rs[0]
+	if r.method != "POST" || r.path != "/v1/Account/"+testAuthID+"/Call/" {
+		t.Fatalf("%s %s", r.method, r.path)
+	}
+	if r.user != testAuthID || r.pass != testAuthToken {
+		t.Fatal("basic auth not set")
+	}
+	if r.contentType != "application/json" {
+		t.Fatalf("content type %q", r.contentType)
+	}
+	if r.body["from"] != "+15551000001" || r.body["to"] != "+15552000002" {
+		t.Fatalf("from/to %v", r.body)
+	}
+	if r.body["answer_url"] != "https://example.com/plivo/answer" || r.body["answer_method"] != "POST" {
+		t.Fatalf("answer %v", r.body)
+	}
+	if r.body["hangup_url"] != "https://example.com/plivo/hangup" || r.body["hangup_method"] != "POST" {
+		t.Fatalf("hangup %v", r.body)
+	}
+	if r.body["ring_timeout"] != float64(30) || r.body["time_limit"] != float64(600) {
+		t.Fatalf("timeouts %v", r.body)
+	}
+}
+
+func TestClientCreateCallValidatesRequiredFields(t *testing.T) {
+	f := &fakePlivo{status: http.StatusCreated, reply: `{"request_uuid":"req-1"}`}
+	c := newTestClient(t, f)
+	for _, req := range []CreateCallRequest{
+		{},
+		{To: "+15552000002", AnswerURL: "https://example.com/answer"},
+		{From: "  ", To: "+15552000002", AnswerURL: "https://example.com/answer"},
+		{From: "+15551000001", AnswerURL: "https://example.com/answer"},
+		{From: "+15551000001", To: "+15552000002"},
+		{From: "+15551000001", To: "+15552000002", AnswerURL: "https://example.com/answer", AnswerMethod: "PUT"},
+		{From: "+15551000001", To: "+15552000002", AnswerURL: "https://example.com/answer", HangupMethod: "DELETE"},
+		{From: "+15551000001", To: "+15552000002", AnswerURL: "https://example.com/answer", RingTimeout: -1},
+		{From: "+15551000001", To: "+15552000002", AnswerURL: "https://example.com/answer", TimeLimit: -1},
+	} {
+		if _, err := c.CreateCall(context.Background(), req); err == nil {
+			t.Errorf("accepted invalid CreateCallRequest: %+v", req)
+		}
+	}
+	if n := len(f.requests()); n != 0 {
+		t.Fatalf("%d requests sent for invalid inputs", n)
+	}
+}
+
+func TestClientCreateCallErrors(t *testing.T) {
+	req := CreateCallRequest{
+		From:      "+15551000001",
+		To:        "invalid-number",
+		AnswerURL: "https://example.com/plivo/answer",
+	}
+
+	for _, tc := range []struct {
+		name   string
+		status int
+		reply  string
+		wantOp bool
+	}{
+		{
+			name:   "400 invalid number",
+			status: http.StatusBadRequest,
+			reply:  `{"api_id":"x","error":"invalid destination number"}`,
+			wantOp: true,
+		},
+		{
+			name:   "401 unauthorized",
+			status: http.StatusUnauthorized,
+			reply:  `{"error":"authentication failed ` + testAuthToken + `"}`,
+			wantOp: true,
+		},
+		{
+			name:   "503 service unavailable",
+			status: http.StatusServiceUnavailable,
+			reply:  `{"error":"carrier unavailable"}`,
+			wantOp: true,
+		},
+		{
+			name:   "201 missing request_uuid",
+			status: http.StatusCreated,
+			reply:  `{"message":"call fired","api_id":"x"}`,
+			wantOp: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakePlivo{status: tc.status, reply: tc.reply}
+			c := newTestClient(t, f)
+			_, err := c.CreateCall(context.Background(), req)
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			if strings.Contains(err.Error(), testAuthToken) {
+				t.Fatalf("token leaked in error: %v", err)
+			}
+			if tc.wantOp {
+				var apiErr *APIError
+				if !errors.As(err, &apiErr) || apiErr.Status != tc.status || apiErr.StatusCode() != tc.status || apiErr.Op != "create call" {
+					t.Fatalf("got %#v, want APIError with status %d", err, tc.status)
+				}
+			}
+		})
+	}
+}

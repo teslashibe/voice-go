@@ -17,6 +17,7 @@ const (
 	EndMaxDuration    EndReason = "max_duration"    // the call reached MaxDuration
 	EndCancelled      EndReason = "cancelled"       // Run's context ended
 	EndReleased       EndReason = "released"        // Release handed the line back without hanging up
+	EndVoicemail      EndReason = "voicemail"       // outbound call reached voicemail and left or ended its message
 	EndError          EndReason = "error"           // the session could not go on
 )
 
