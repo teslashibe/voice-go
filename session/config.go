@@ -222,6 +222,11 @@ type Config struct {
 	// as the call connects, so its prompt cache is warm for the first turn.
 	Prefill bool
 
+	// Outbound configures call-start behavior for outbound calls (waiting
+	// for the callee, voicemail detection and message playback, and call
+	// screener handling). Nil keeps standard inbound call-start behavior.
+	Outbound *OutboundConfig
+
 	// Observer receives the call's events for records, one at a time.
 	Observer func(Event)
 
@@ -380,6 +385,11 @@ func (c *Config) defaults() {
 	if c.Lines == nil {
 		c.Lines = NewLineCache(c.Voice)
 	}
+	if c.Outbound != nil {
+		ob := *c.Outbound
+		ob.defaults()
+		c.Outbound = &ob
+	}
 }
 
 func (c *Config) validate() error {
@@ -438,6 +448,11 @@ func (c *Config) validate() error {
 	if err := c.WaitFillers.Validate(); err != nil {
 		errs = append(errs, err)
 	}
+	if c.Outbound != nil {
+		if err := c.Outbound.validate(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if err := errors.Join(errs...); err != nil {
 		return fmt.Errorf("session: %w", err)
 	}
@@ -457,6 +472,9 @@ func (c Config) FixedLines() []string {
 	out = append(out, c.WaitFillers.Lines...)
 	for _, t := range c.WaitFillers.PerTool {
 		out = append(out, t.Lines...)
+	}
+	if c.Outbound != nil {
+		out = append(out, c.Outbound.VoicemailMessage, c.Outbound.ScreenerLine, c.Outbound.ScreenerFollowup)
 	}
 	var keep []string
 	for _, l := range out {
