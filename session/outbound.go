@@ -324,6 +324,10 @@ func (c *call) toVoicemail() {
 func (c *call) toScreener() {
 	ob := c.cfg.Outbound
 	c.stopAgentForOutbound()
+	// The call-start timer (the silent-pickup wait) ends here: a screener
+	// has answered, so it must not fire while the screener's question is
+	// still playing and start the first message over it.
+	c.disarm(timerOutbound)
 	if strings.TrimSpace(ob.ScreenerLine) == "" {
 		c.ob.calleeSpoke, c.ob.silentVMArmed = false, false
 		c.ob.phase = outboundOpening
