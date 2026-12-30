@@ -700,7 +700,6 @@ func (c *call) audioBetween(a, b time.Duration) []int16 {
 }
 
 func (c *call) onSpeechStart(at time.Duration) {
-	c.onOutboundSpeechStart()
 	if u := c.utt; u != nil {
 		if u.pausing { // the caller went on after a pause the hook, or the recognizer, called unfinished
 			u.pausing = false
@@ -1404,7 +1403,7 @@ func (c *call) commitHistory() {
 func (c *call) onEvent(e any) {
 	switch e := e.(type) {
 	case speechProbeDone:
-		if c.utt == e.utt && c.sttPending == 0 && !c.agentActive() && c.ending == "" && !c.held &&
+		if c.utt == e.utt && c.sttPending == 0 && !c.agentActive() && c.ending == "" && !c.held && !c.outboundActive() &&
 			e.tr.Text == "" && e.tr.RecoveryHint != "" && c.cfg.FixedReply != nil {
 			if text := c.cfg.FixedReply(e.tr); text != "" {
 				c.dropIdleGen()
@@ -1533,7 +1532,10 @@ func (c *call) onTranscript(d sttDone) {
 	c.sttPending--
 	ct := callerTurn(d.text, d.tr, c.since(u.startAt), c.since(u.endAt))
 	c.stamp(&ct, u, d.at)
-	if d.err == nil && d.text == "" && d.tr.RecoveryHint != "" && c.ending == "" && !c.held &&
+	// A recovery hint's fixed reply belongs to the normal loop: while the
+	// outbound controller owns call-start it would speak over the wait and
+	// leave it with nothing said, so the controller decides instead.
+	if d.err == nil && d.text == "" && d.tr.RecoveryHint != "" && c.ending == "" && !c.held && !c.outboundActive() &&
 		(!c.agentActive() || c.interruptibleNow()) && c.cfg.FixedReply != nil &&
 		slices.Contains(c.cfg.BargeIn.FixedReplyHints, d.tr.RecoveryHint) {
 		if text := c.cfg.FixedReply(d.tr); text != "" {

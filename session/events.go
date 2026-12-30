@@ -18,6 +18,7 @@ const (
 	EndCancelled      EndReason = "cancelled"       // Run's context ended
 	EndReleased       EndReason = "released"        // Release handed the line back without hanging up
 	EndVoicemail      EndReason = "voicemail"       // outbound call reached voicemail and left or ended its message
+	EndUnreachable    EndReason = "unreachable"     // outbound call: a recording said the callee can't be reached; nothing was said
 	EndError          EndReason = "error"           // the session could not go on
 )
 
