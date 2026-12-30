@@ -445,3 +445,217 @@ func TestOutboundWithoutWaitForCalleeStillHandlesVoicemailAndScreener(t *testing
 		}
 	})
 }
+
+// 8. WaitForCallee: false + silent callee: FirstMessage plays immediately,
+// SilentVoicemailAfter arms once FirstMessage is heard (including when left at
+// zero to use DefaultSilentVoicemailAfter), idle reprompts are suppressed,
+// VoicemailMessage plays in full, and the call ends EndVoicemail.
+func TestOutboundWithoutWaitForCalleeSilentCalleeLeavesVoicemail(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		silentVM time.Duration
+	}{
+		{"explicit SilentVoicemailAfter", 3000 * time.Millisecond},
+		{"default SilentVoicemailAfter from VoicemailMessage", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := newRig(t, false, func(int, llm.Request) []llm.Event {
+					return text("Should never run.")
+				})
+				r.cfg.FirstMessage = "Hi, this is Linda from Redding Gastroenterology. This call may be recorded."
+				r.cfg.Idle = session.Idle{
+					After: 2 * time.Second,
+					Max:   2,
+					Lines: []string{"Are you still there?", "I'm still here whenever you're ready."},
+				}
+				r.cfg.SilenceTimeout = 60 * time.Second
+				r.cfg.Outbound = &session.OutboundConfig{
+					WaitForCallee:        false,
+					SilentVoicemailAfter: tc.silentVM,
+					VoicemailMessage:     "Hi, this is Linda from Redding Gastroenterology. Please call our office back at five three zero, two four three, eight six six seven. Thank you.",
+				}
+				r.run()
+				synctest.Wait()
+
+				// FirstMessage (2 sentences, 800ms total) plays immediately at call start.
+				r.hush(1000 * time.Millisecond)
+				r.waitFor("first message heard", func() bool {
+					first := r.entries(session.EntryFirst)
+					return len(first) == 2 && first[0].Heard && first[1].Heard
+				})
+
+				// Callee stays completely silent for SilentVoicemailAfter (3.0s) + VoicemailMessage playback.
+				r.hush(5000 * time.Millisecond)
+				if reason := r.end(); reason != session.EndVoicemail {
+					t.Fatalf("reason %q, want %q", reason, session.EndVoicemail)
+				}
+				if len(r.model.requests()) != 0 {
+					t.Fatalf("model called %d times, want 0", len(r.model.requests()))
+				}
+				if idle := r.entries(session.EntryIdle); len(idle) != 0 {
+					t.Fatalf("unexpected idle reprompts: %+v", idle)
+				}
+				closing := r.entries(session.EntryClosing)
+				if len(closing) != 3 || !closing[0].Heard || !closing[1].Heard || !closing[2].Heard {
+					t.Fatalf("voicemail closing entries: %+v", closing)
+				}
+				if r.line.Hangups() != 1 {
+					t.Fatalf("hangups = %d, want 1", r.line.Hangups())
+				}
+			})
+		})
+	}
+}
+
+// 9. ScreenerLine: "" on a screener turn: speaks FirstMessage in
+// outboundScreenerReply, suppresses idle reprompts and SilentVoicemailAfter
+// during ScreenerWait, and either hands a human pickup to ScreenerFollowup +
+// model or ends EndSilenceTimeout when nobody picks up.
+func TestOutboundEmptyScreenerLineWaitsQuietlyInScreenerReply(t *testing.T) {
+	t.Run("nobody picks up ends EndSilenceTimeout after ScreenerWait without idle reprompts", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r := newRig(t, false, func(int, llm.Request) []llm.Event {
+				return text("Should never run.")
+			})
+			qstt := &queueSTT{}
+			qstt.push("Hi, this is a call screening service for the person you're trying to reach. Please state your name and reason for calling.")
+			r.cfg.STT = qstt
+			r.cfg.FirstMessage = "Hi, this is Linda calling from The Pulmonology Group, Dr. Sayal's office. Am I speaking with Zztest?"
+			r.cfg.Idle = session.Idle{
+				After: 10 * time.Second,
+				Max:   2,
+				Lines: []string{"I'm here — go ahead whenever you're ready.", "Are you still there?"},
+			}
+			r.cfg.SilenceTimeout = 45 * time.Second
+			r.cfg.Outbound = &session.OutboundConfig{
+				WaitForCallee:        false,
+				SilentVoicemailAfter: 3 * time.Second,
+				VoicemailMessage:     "Hello, this is the scheduling team at The Pulmonology Group. Please give us a call back.",
+				ScreenerLine:         "",
+				ScreenerWait:         25 * time.Second,
+			}
+			r.run()
+			synctest.Wait()
+
+			// Opening FirstMessage starts, and screener speaks from 1s to 2s.
+			r.hush(1000 * time.Millisecond)
+			r.say(lvlChange, 1000*time.Millisecond)
+			r.hush(800 * time.Millisecond)
+			r.waitFor("screener turn observed", func() bool { return len(r.callerTurns()) == 1 })
+
+			// toScreener() speaks FirstMessage (2 sentences, 800ms) in outboundScreenerReply.
+			r.hush(1000 * time.Millisecond)
+			r.waitFor("screener reply FirstMessage heard", func() bool {
+				first := r.entries(session.EntryFirst)
+				return len(first) == 4 && first[2].Heard && first[3].Heard
+			})
+
+			// 20 seconds into ScreenerWait (past 3s SilentVoicemailAfter and two 10s Idle.After windows):
+			// the call must still be waiting quietly with 0 idle reprompts and 0 voicemail closing lines.
+			r.hush(20 * time.Second)
+			select {
+			case reason := <-r.done:
+				t.Fatalf("call ended early (%q) before ScreenerWait elapsed", reason)
+			default:
+			}
+			if idle := r.entries(session.EntryIdle); len(idle) != 0 {
+				t.Fatalf("idle reprompts fired during ScreenerWait: %+v", idle)
+			}
+			if closing := r.entries(session.EntryClosing); len(closing) != 0 {
+				t.Fatalf("voicemail closing fired during ScreenerWait: %+v", closing)
+			}
+
+			// Remaining 6 seconds of ScreenerWait elapses -> EndSilenceTimeout.
+			r.hush(6 * time.Second)
+			if reason := r.end(); reason != session.EndSilenceTimeout {
+				t.Fatalf("reason %q, want %q", reason, session.EndSilenceTimeout)
+			}
+			if idle := r.entries(session.EntryIdle); len(idle) != 0 {
+				t.Fatalf("idle reprompts fired: %+v", idle)
+			}
+			if len(r.model.requests()) != 0 {
+				t.Fatalf("model called %d times, want 0", len(r.model.requests()))
+			}
+			if r.line.Hangups() != 1 {
+				t.Fatalf("hangups = %d, want 1", r.line.Hangups())
+			}
+		})
+	})
+
+	t.Run("human picks up during ScreenerWait speaks ScreenerFollowup and hands to model", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r := newRig(t, false, func(int, llm.Request) []llm.Event {
+				return text("I can certainly help you schedule your appointment.")
+			})
+			qstt := &queueSTT{}
+			qstt.push(
+				"Hi, this is a call screening service for the person you're trying to reach. Please state your name and reason for calling.",
+				"Hello, this is Zztest.",
+			)
+			r.cfg.STT = qstt
+			r.cfg.FirstMessage = "Hi, this is Linda calling from The Pulmonology Group, Dr. Sayal's office. Am I speaking with Zztest?"
+			r.cfg.Idle = session.Idle{
+				After: 5 * time.Second,
+				Max:   2,
+				Lines: []string{"I'm here — go ahead whenever you're ready.", "Are you still there?"},
+			}
+			r.cfg.Outbound = &session.OutboundConfig{
+				WaitForCallee:        false,
+				SilentVoicemailAfter: 3 * time.Second,
+				VoicemailMessage:     "Hello, this is the scheduling team at The Pulmonology Group. Please give us a call back.",
+				ScreenerLine:         "",
+				ScreenerFollowup:     "Hi, this is Linda calling from The Pulmonology Group, Dr. Sayal's office. Am I speaking with Zztest?",
+				ScreenerWait:         time.Second, // host's outboundNoScreenerLineWait upgraded to DefaultScreenerWait when FirstMessage is spoken
+			}
+			r.run()
+			synctest.Wait()
+
+			// Screener speaks.
+			r.hush(1000 * time.Millisecond)
+			r.say(lvlChange, 1000*time.Millisecond)
+			r.hush(800 * time.Millisecond)
+			r.waitFor("screener turn observed", func() bool { return len(r.callerTurns()) == 1 })
+
+			// FirstMessage plays to screener.
+			r.hush(1000 * time.Millisecond)
+			r.waitFor("screener reply FirstMessage heard", func() bool {
+				first := r.entries(session.EntryFirst)
+				return len(first) == 4 && first[2].Heard && first[3].Heard
+			})
+
+			// 12 seconds later (past 3s SilentVoicemailAfter and two 5s Idle.After intervals), human picks up.
+			r.hush(12 * time.Second)
+			if idle := r.entries(session.EntryIdle); len(idle) != 0 {
+				t.Fatalf("idle reprompts fired during ScreenerWait: %+v", idle)
+			}
+			if closing := r.entries(session.EntryClosing); len(closing) != 0 {
+				t.Fatalf("voicemail closing fired during ScreenerWait: %+v", closing)
+			}
+
+			r.say(lvlTuesday, 600*time.Millisecond)
+			r.hush(800 * time.Millisecond)
+
+			// ScreenerFollowup plays and model turn runs.
+			r.hush(2 * time.Second)
+			r.waitFor("model turn after screener pickup", func() bool { return len(r.model.requests()) == 1 })
+			r.waitFor("model reply heard", func() bool {
+				rep := r.entries(session.EntryReply)
+				return len(rep) == 1 && rep[0].Heard
+			})
+			says := r.entries(session.EntrySay)
+			if len(says) != 2 || !says[0].Heard || !says[1].Heard {
+				t.Fatalf("unexpected ScreenerFollowup entries: %+v", says)
+			}
+			msgs := r.model.requests()[0].Messages
+			if last := msgs[len(msgs)-1]; last.Role != "user" || last.Content != "Hello, this is Zztest." {
+				t.Fatalf("unexpected model messages: %+v", msgs)
+			}
+
+			r.line.Close()
+			if reason := r.end(); reason != session.EndLineClosed {
+				t.Fatalf("reason %q, want %q", reason, session.EndLineClosed)
+			}
+		})
+	})
+}
