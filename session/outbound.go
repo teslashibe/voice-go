@@ -144,6 +144,11 @@ var defaultScreenerPhrases = []string{
 	"state your name and reason",
 	"state your name and why",
 	"say your name and why",
+	"record your name and reason",
+	"if you record your name",
+	"see if this person is available",
+	"please hold while i connect",
+	"hold while i try to connect",
 	"google call screen",
 	"screening this call",
 	"live voicemail",
@@ -193,6 +198,9 @@ var defaultVoicemailPhrases = []string{
 	"are unavailable to take your call",
 	"i can't come to the phone",
 	"i cannot come to the phone",
+	"finished recording",
+	"you may hang up",
+	"is not available",
 }
 
 // DefaultClassifyOutboundTurn classifies a callee's opening utterance as

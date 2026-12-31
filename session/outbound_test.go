@@ -47,6 +47,8 @@ func TestDefaultClassifyOutboundTurn(t *testing.T) {
 		"The person you are trying to reach is not available.",
 		"Your call has been forwarded to an automated voice messaging system.",
 		"We are unavailable to take your call.",
+		"When you have finished recording, you may hang up or press 1 for more options.",
+		"555-0199 is not available.",
 	} {
 		if got := session.DefaultClassifyOutboundTurn(s); got != session.OutboundVoicemail {
 			t.Errorf("DefaultClassifyOutboundTurn(%q) = %v, want OutboundVoicemail", s, got)
@@ -56,6 +58,8 @@ func TestDefaultClassifyOutboundTurn(t *testing.T) {
 	for _, s := range []string{
 		"Hi, please state your name and reason for calling.",
 		"Please say your name and why you are calling.",
+		"Hi, if you record your name and reason for calling, I'll see if this person is available.",
+		"Please hold while I connect you.",
 		"Hi, the person you're calling is using a screening service from Google. Google Call Screen will get a copy.",
 		"An assistant is screening this call.",
 		"Live Voicemail: ask why you're calling.",
